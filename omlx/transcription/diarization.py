@@ -86,7 +86,8 @@ class SpeakerTextStream:
 
 async def transcription_events(engine, path, model, max_tokens, language=None, prompt=None,
                                diarize=True, translate=False, target_language='Ukrainian',
-                               translation_model=None, translation_context='', visual=None, video_path=None):
+                               translation_model=None, translation_context='', visual=None, video_path=None,
+                               speaker_session=None):
     from omlx.api import audio_routes as audio
     raw = []
     formatter = SpeakerTextStream()
@@ -107,6 +108,12 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
         'max_tokens': max_tokens,
         'language': effective_language,
     }
+    # Live mic chunks: session-wide speaker IDs (see streaming_saa). Chunk-local
+    # tags are only final after relabel, so no per-token text is streamed.
+    if not diarize:
+        speaker_session = None
+    if speaker_session is not None:
+        kw['speaker_session'] = speaker_session
     iterator = None
     native_scope = nullcontext()
     native_capture = None
@@ -156,14 +163,14 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             generation_tokens = max(generation_tokens, int(chunk.get('generation_tokens') or 0))
             prompt_tokens = max(prompt_tokens, int(chunk.get('prompt_tokens') or 0))
             delta = formatter.feed(raw[-1]) if diarize else raw[-1]
-            if delta and not translate:
+            if delta and not translate and speaker_session is None:
                 yield audio._sse_event({'type': 'transcript.text.delta', 'delta': delta})
             if _trim_repetition_loop(''.join(raw))[1]:
                 hallucination_truncated = True
                 yield audio._sse_event({'type': 'transcript.status',
                     'message': 'Виявлено зациклений фрагмент (ймовірно, тиша чи шум); зупиняю цю розшифровку раніше.'})
                 break
-        if diarize and not translate:
+        if diarize and not translate and speaker_session is None:
             tail = formatter.feed('', final=True)
             if tail:
                 yield audio._sse_event({'type': 'transcript.text.delta', 'delta': tail})
@@ -173,6 +180,8 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
         text = ''.join(raw)
         if hallucination_truncated:
             text, _ = _trim_repetition_loop(text)
+        if speaker_session is not None:
+            text = speaker_session.relabel(text)
         source_text = readable_text(text) if diarize else text.strip()
         source_segments = speaker_segments(text) if diarize else []
         if diarize and text.strip() and (not source_segments or text[:SPEAKER.search(text).start()].strip()):

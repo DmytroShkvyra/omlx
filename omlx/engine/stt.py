@@ -892,6 +892,12 @@ class STTEngine(BaseNonStreamingEngine):
 
         # Fork modification: use segmented Nemotron ASR without resetting SAA.
         from ..transcription.runtime import is_nemotron_model
+        # Fork modification: a live mic session passes one StreamingSpeakerSession
+        # so consecutive SAA chunks share the Sortformer speaker state.
+        speaker_session = kwargs.pop('speaker_session', None)
+        if speaker_session is not None and (
+                not is_nemotron_model(self._model) or kwargs.get('task') != 'saa'):
+            speaker_session = None
         if is_nemotron_model(self._model) and kwargs.get('task') not in ('saa', 'translate'):
             iterator = self._transcribe_stream_segmented(
                 audio_path, language=language, prompt=prompt, **kwargs
@@ -969,7 +975,10 @@ class STTEngine(BaseNonStreamingEngine):
         def _next_chunk():
             nonlocal iterator
             if iterator is None:
-                iterator = iter(model.generate(audio_path, **gen_kwargs))
+                if speaker_session is not None:
+                    iterator = iter(speaker_session.generate(model, audio_path, **gen_kwargs))
+                else:
+                    iterator = iter(model.generate(audio_path, **gen_kwargs))
             try:
                 result = next(iterator)
             except StopIteration:

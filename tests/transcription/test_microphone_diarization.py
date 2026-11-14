@@ -241,7 +241,8 @@ class IncrementalPreviewTests(unittest.IsolatedAsyncioTestCase):
                 done_preview.clear()
                 await socket.feed({'bytes': b'\x10\x00' * frames})
                 await asyncio.wait_for(done_preview.wait(), 2)
-            await socket.feed({'bytes': b'\x10\x00' * stop_tail})
+            if stop_tail:
+                await socket.feed({'bytes': b'\x10\x00' * stop_tail})
             await socket.feed({'text': '{"type":"stop"}'})
             await asyncio.wait_for(task, 2)
             self.assertEqual(list(Path(directory).glob('*.wav')), [])
@@ -263,6 +264,12 @@ class IncrementalPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decoded, [16000, 16000, 40000])
         self.assertEqual(sent[-1]['text'], 'w40000')
         self.assertEqual(sent[-1]['speaker_scope'], 'recording')
+
+    async def test_stop_right_after_a_diarized_preview_still_runs_the_final_pass(self):
+        decoded, sent = await self._run(True, [16000], 0)
+        self.assertEqual(decoded, [16000, 16000])
+        self.assertEqual(sent[-1]['type'], 'transcript.done')
+        self.assertEqual(sent[-1]['text'], 'w16000')
 
     def test_quiet_cut_lands_in_the_pause_near_the_window_end(self):
         loud = b'\x00\x40' * 16000 * 5
