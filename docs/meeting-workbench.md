@@ -92,6 +92,19 @@ apps/omlx-mac --sdk <sdk-path> -c release --filter
 'AppConfigTests|ReleasesCheckerTests'`. Local CLI-only validation instead checks
 the bundle signature, embedded Python imports and an actual app-managed server.
 
+By default the bundle is signed ad-hoc. Ad-hoc signatures change with every
+build, so macOS asks again for privacy permissions (for example access to a
+removable volume holding the models) after each rebuild. For repeated local
+builds, create one self-signed identity and pass it to every build:
+
+```bash
+apps/omlx-mac/Scripts/create_local_signing_identity.sh   # once; prints the flags
+python3 apps/omlx-mac/Scripts/build_meeting_app.py --donor ... --sdk ...   --sign-identity <sha1> --keychain ~/Library/Keychains/omlx-meeting-signing.keychain-db   --keychain-password-file ~/.config/omlx-meeting-signing/keychain-password
+```
+
+The identity lives in its own keychain, so this also works over SSH. It is not
+an Apple Developer ID and is not trusted system-wide.
+
 Outputs are `dist/meeting-workbench/oMLX Meeting Workbench.app` and
 `dist/meeting-workbench/oMLX-Meeting-Workbench-0.7.3-arm64.dmg`. The local build
 is ad-hoc signed and signature-verified, not Apple-notarized. Its runtime OS
