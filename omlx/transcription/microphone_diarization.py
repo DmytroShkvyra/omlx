@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Fork modification: migrated meeting transcription features from the local prototype.
-"""PCM microphone diarization and translation with cumulative previews and a final SAA pass."""
+"""PCM microphone diarization and translation with incremental previews and a final pass.
+
+Fork fix (#preview-slowdown): previews used to snapshot the WHOLE recording
+on every tick and re-run Nemotron (audio encoder, prefill and the full
+decode, plus translation of every turn) over it. Each preview therefore cost
+O(recording length) and the session slowed down steadily the longer it ran.
+Previews now decode only the audio added since the previous preview, cut at
+a pause, and append the result to the already committed text. The final pass
+after Stop still covers the whole recording where cross-chunk consistency
+matters (speaker IDs, translation); plain ASR reuses the committed chunks.
+"""
 import asyncio
 import contextlib
 import json
@@ -17,6 +27,13 @@ BYTES_PER_SECOND = SAMPLE_RATE * 2
 PREVIEW_SECONDS = 15
 TRANSLATION_SECONDS = 4
 TRANSLATION_SILENCE_SECONDS = .6
+# A preview chunk is cut at the quietest 20 ms frame inside its last
+# QUIET_SEARCH_SECONDS, so words are not split between chunks. Shorter
+# windows are decoded whole.
+QUIET_SEARCH_SECONDS = 2
+MIN_CUT_WINDOW_SECONDS = 4
+# Nemotron rejects audio shorter than one STFT hop; ignore crumbs this small.
+MIN_DECODE_BYTES = BYTES_PER_SECOND // 10
 
 
 class PCMRecording:
@@ -43,7 +60,32 @@ class PCMRecording:
             remaining = remaining[written:]
         self.size += len(data)
 
-    def snapshot(self, size):
+    def read(self, start, end):
+        with self.path.open('rb') as source:
+            source.seek(start)
+            data = source.read(end - start)
+        if len(data) != end - start:
+            raise RuntimeError('Не вдалося прочитати повний запис мікрофона.')
+        return data
+
+    def quiet_cut(self, start, end):
+        """Return an even byte offset in (start, end] that falls in a pause."""
+        if end - start < MIN_CUT_WINDOW_SECONDS * BYTES_PER_SECOND:
+            return end
+        import numpy as np
+        search_start = end - QUIET_SEARCH_SECONDS * BYTES_PER_SECOND
+        samples = np.frombuffer(self.read(search_start, end), dtype='<i2').astype(np.float64)
+        frame = SAMPLE_RATE // 50
+        count = len(samples) // frame
+        if count == 0:
+            return end
+        energy = (samples[:count * frame].reshape(count, frame) ** 2).mean(axis=1)
+        # Latest of the quietest frames keeps the carried-over tail short.
+        quietest = count - 1 - int(np.argmin(energy[::-1]))
+        cut = search_start + (quietest * frame + frame // 2) * 2
+        return min(end, max(start + 2, cut))
+
+    def snapshot(self, size, start=0):
         with tempfile.NamedTemporaryFile(dir=self.directory, suffix='.wav', delete=False) as tmp:
             path = tmp.name
         try:
@@ -51,7 +93,8 @@ class PCMRecording:
                 out.setnchannels(1)
                 out.setsampwidth(2)
                 out.setframerate(SAMPLE_RATE)
-                remaining = size
+                source.seek(start)
+                remaining = size - start
                 while remaining:
                     chunk = source.read(min(1024 * 1024, remaining))
                     if not chunk:
@@ -130,7 +173,76 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
             if (client_gone or receiver_error) and processor is not None:
                 processor.cancel()
 
+    def status_detail():
+        if stopping:
+            if translate and diarize:
+                return f'Мікрофон вимкнено. Узгоджую мовців та фіналізую переклад ({target_language}) у всьому записі…'
+            if translate:
+                return f'Мікрофон вимкнено. Фіналізую переклад ({target_language}) у всьому записі…'
+            if diarize:
+                return 'Мікрофон вимкнено. Узгоджую мовців у всьому записі…'
+            return 'Мікрофон вимкнено. Фіналізую транскрипцію…'
+        if translate and diarize:
+            return f'Діаризація та переклад ({target_language}): аналізую нову частину запису; текст оновлюється.'
+        if translate:
+            return f'Переклад ({target_language}): аналізую нову частину запису; текст оновлюється.'
+        if diarize:
+            return 'Діаризація: аналізую нову частину запису; попередні позначки мовців можуть змінитися.'
+        return 'Аналізую нову частину запису…'
+
+    separator = '\n\n' if diarize else ('\n' if translate else ' ')
+
+    def joined(*parts):
+        return separator.join(part.strip() for part in parts if part and part.strip())
+
+    async def decode(start, size, prefix, report_seconds):
+        """One model pass over audio bytes [start, size); partials include prefix."""
+        snapshot = asyncio.create_task(asyncio.to_thread(recording.snapshot, size, start))
+        try:
+            path = await asyncio.shield(snapshot)
+        except asyncio.CancelledError:
+            path = await snapshot
+            Path(path).unlink(missing_ok=True)
+            raise
+        events = transcription_events(engine, path, model, DEFAULT_MAX_TOKENS, language, None,
+                                      diarize=diarize, translate=translate, target_language=target_language,
+                                      translation_model=translation_model, translation_context=translation_context,
+                                      **({'visual': visual} if visual is not None else {}))
+        text = ''
+        sent_at = 0
+        result = None
+        try:
+            async for event in events:
+                payload = json.loads(event.removeprefix('data: '))
+                if payload['type'] == 'transcript.status':
+                    await websocket.send_json({'type': 'status', 'detail': payload['message']})
+                if payload['type'] == 'transcript.visual':
+                    await websocket.send_json({'type': 'visual.context', 'visual': payload['visual']})
+                if payload['type'] == 'error':
+                    raise RuntimeError(payload['error']['message'])
+                if payload['type'] == 'transcript.text.delta':
+                    text += payload['delta']
+                    if time.monotonic() - sent_at >= 0.2:
+                        await websocket.send_json({'type': 'transcript.partial', 'text': joined(prefix, text),
+                            'provisional': True, 'audio_seconds': report_seconds})
+                        sent_at = time.monotonic()
+                elif payload['type'] == 'transcript.text.done':
+                    result = payload
+        finally:
+            await events.aclose()
+        if result is None:
+            raise RuntimeError('Обробка завершилася без повного результату.')
+        return result
+
     async def process():
+        # Visual timing maps frames onto session time, so it keeps the
+        # whole-recording pass. Everything else previews incrementally.
+        incremental = visual is None
+        # Plain ASR has no cross-chunk state (Nemotron ASR already decodes
+        # independent 30 s windows), so its final result reuses the chunks.
+        reuse_chunks = incremental and not diarize and not translate
+        committed_size = 0
+        committed_text = ''
         last_size = 0
         last_visual_version = -1
         result = None
@@ -146,84 +258,67 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                     'provisional': False, 'audio_bytes': 0, 'audio_seconds': 0})
                 return
             size = recording.size
-            if size != last_size or (visual is not None and visual.version != last_visual_version):
-                if boundary is not None:
-                    boundary.snapshot_started(size)
-                if stopping:
-                    if translate and diarize:
-                        detail = f'Мікрофон вимкнено. Узгоджую мовців та фіналізую переклад ({target_language}) у всьому записі…'
-                    elif translate:
-                        detail = f'Мікрофон вимкнено. Фіналізую переклад ({target_language}) у всьому записі…'
-                    elif diarize:
-                        detail = 'Мікрофон вимкнено. Узгоджую мовців у всьому записі…'
-                    else:
-                        detail = 'Мікрофон вимкнено. Фіналізую транскрипцію…'
-                else:
-                    if translate and diarize:
-                        detail = f'Діаризація та переклад ({target_language}): аналізую запис; текст оновлюється.'
-                    elif translate:
-                        detail = f'Переклад ({target_language}): аналізую запис; текст оновлюється.'
-                    elif diarize:
-                        detail = 'Діаризація: аналізую запис; попередні позначки мовців можуть змінитися.'
-                    else:
-                        detail = 'Аналізую запис…'
 
-                await websocket.send_json({'type': 'status', 'detail': detail,
-                    'trigger': 'stop' if stopping else due, 'audio_seconds': size / BYTES_PER_SECOND})
-                snapshot = asyncio.create_task(asyncio.to_thread(recording.snapshot, size))
-                try:
-                    path = await asyncio.shield(snapshot)
-                except asyncio.CancelledError:
-                    path = await snapshot
-                    Path(path).unlink(missing_ok=True)
-                    raise
-                events = transcription_events(engine, path, model, DEFAULT_MAX_TOKENS, language, None,
-                                              diarize=diarize, translate=translate, target_language=target_language,
-                                              translation_model=translation_model, translation_context=translation_context,
-                                              **({'visual': visual} if visual is not None else {}))
-                text = ''
-                sent_at = 0
-                result = None
-                try:
-                    async for event in events:
-                        payload = json.loads(event.removeprefix('data: '))
-                        if payload['type'] == 'transcript.status':
-                            await websocket.send_json({'type': 'status', 'detail': payload['message']})
-                        if payload['type'] == 'transcript.visual':
-                            await websocket.send_json({'type': 'visual.context', 'visual': payload['visual']})
-                        if payload['type'] == 'error':
-                            raise RuntimeError(payload['error']['message'])
-                        if payload['type'] == 'transcript.text.delta':
-                            text += payload['delta']
-                            if time.monotonic() - sent_at >= 0.2:
-                                await websocket.send_json({'type': 'transcript.partial', 'text': text,
-                                    'provisional': True, 'audio_seconds': size / BYTES_PER_SECOND})
-                                sent_at = time.monotonic()
-                        elif payload['type'] == 'transcript.text.done':
-                            result = payload
-                finally:
-                    await events.aclose()
-                if result is None:
-                    raise RuntimeError('Обробка завершилася без повного результату.')
-                last_size = size
-                if visual is not None:
-                    last_visual_version = result.get('visual', {}).get('processed_version', -1)
-            if (stopping and recording.size == last_size and not (visual is not None and
-                    (visual.pending or visual.version != last_visual_version))):
-                await websocket.send_json({'type': 'transcript.done', 'text': result['text'],
-                    'segments': result.get('segments', []), 'provisional': False,
-                    'source_text': result.get('source_text', ''),
-                    'source_segments': result.get('source_segments', []),
-                    'diarize': diarize, 'translate': translate,
-                    'target_language': target_language if translate else None,
-                    'translation_model': translation_model if translate else None,
-                    'audio_bytes': last_size, 'audio_seconds': last_size / BYTES_PER_SECOND,
-                    'speaker_scope': 'recording' if diarize else None, 'timestamps': result.get('timestamps', False),
-                    **({k: result[k] for k in ('timestamp_type', 'timing_window_seconds') if k in result}),
-                    **({'visual': result.get('visual')} if visual is not None else {})})
+            if stopping and reuse_chunks:
+                await websocket.send_json({'type': 'status', 'detail': status_detail(),
+                    'trigger': 'stop', 'audio_seconds': size / BYTES_PER_SECOND})
+                if size - committed_size >= MIN_DECODE_BYTES:
+                    tail = await decode(committed_size, size, committed_text, size / BYTES_PER_SECOND)
+                    committed_text = joined(committed_text, tail['text'])
+                committed_size = size
+                if recording.size != size:
+                    continue  # more audio arrived before Stop was processed
+                await websocket.send_json({'type': 'transcript.done', 'text': committed_text,
+                    'segments': [], 'provisional': False,
+                    'source_text': committed_text, 'source_segments': [],
+                    'diarize': diarize, 'translate': translate, 'target_language': None,
+                    'translation_model': None, 'audio_bytes': size, 'audio_seconds': size / BYTES_PER_SECOND,
+                    'speaker_scope': None, 'timestamps': False})
                 return
-            await websocket.send_json({'type': 'transcript.partial', 'text': result['text'],
-                'provisional': True, 'audio_seconds': last_size / BYTES_PER_SECOND})
+
+            if not stopping and incremental:
+                # SpeechBoundary already schedules translation previews at pauses;
+                # fixed-interval previews pick the nearest pause themselves.
+                end = size if boundary is not None else await asyncio.to_thread(
+                    recording.quiet_cut, committed_size, size)
+                if boundary is not None:
+                    boundary.snapshot_started(end)
+                await websocket.send_json({'type': 'status', 'detail': status_detail(),
+                    'trigger': due, 'audio_seconds': end / BYTES_PER_SECOND})
+                chunk = await decode(committed_size, end, committed_text, end / BYTES_PER_SECOND)
+                committed_text = joined(committed_text, chunk['text'])
+                committed_size = last_size = end
+                await websocket.send_json({'type': 'transcript.partial', 'text': committed_text,
+                    'provisional': True, 'audio_seconds': end / BYTES_PER_SECOND})
+            else:
+                # Whole-recording pass: the final result, or a visual preview.
+                if size != last_size or (visual is not None and visual.version != last_visual_version):
+                    if boundary is not None:
+                        boundary.snapshot_started(size)
+                    await websocket.send_json({'type': 'status', 'detail': status_detail(),
+                        'trigger': 'stop' if stopping else due, 'audio_seconds': size / BYTES_PER_SECOND})
+                    result = await decode(0, size, '', size / BYTES_PER_SECOND)
+                    last_size = size
+                    if visual is not None:
+                        last_visual_version = result.get('visual', {}).get('processed_version', -1)
+                if (stopping and recording.size == last_size and not (visual is not None and
+                        (visual.pending or visual.version != last_visual_version))):
+                    await websocket.send_json({'type': 'transcript.done', 'text': result['text'],
+                        'segments': result.get('segments', []), 'provisional': False,
+                        'source_text': result.get('source_text', ''),
+                        'source_segments': result.get('source_segments', []),
+                        'diarize': diarize, 'translate': translate,
+                        'target_language': target_language if translate else None,
+                        'translation_model': translation_model if translate else None,
+                        'audio_bytes': last_size, 'audio_seconds': last_size / BYTES_PER_SECOND,
+                        'speaker_scope': 'recording' if diarize else None, 'timestamps': result.get('timestamps', False),
+                        **({k: result[k] for k in ('timestamp_type', 'timing_window_seconds') if k in result}),
+                        **({'visual': result.get('visual')} if visual is not None else {})})
+                    return
+                if stopping:
+                    continue
+                await websocket.send_json({'type': 'transcript.partial', 'text': result['text'],
+                    'provisional': True, 'audio_seconds': last_size / BYTES_PER_SECOND})
             if translate and diarize:
                 ready_msg = f'Діаризація та переклад ({target_language}): слухаю. Остаточний результат — після Стоп.'
             elif translate:

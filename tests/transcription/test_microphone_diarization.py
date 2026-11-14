@@ -215,6 +215,75 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(mic.run_microphone_session(socket, engine, 'test', directory, 100000), 2)
         self.assertFalse(engine.active)
 
+class IncrementalPreviewTests(unittest.IsolatedAsyncioTestCase):
+    """Fork fix (#preview-slowdown): previews must not re-decode old audio."""
+
+    async def _run(self, diarize, chunks, stop_tail):
+        socket, engine = Socket(), Engine()
+        decoded = []
+        done_preview = asyncio.Event()
+
+        async def inference(engine, path, *args, **kwargs):
+            try:
+                with wave.open(path) as audio:
+                    frames = audio.getnframes()
+                decoded.append(frames)
+                yield 'data: ' + json.dumps({'type': 'transcript.text.done', 'text': f'w{frames}', 'segments': []})
+            finally:
+                Path(path).unlink(missing_ok=True)
+                done_preview.set()
+
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory, \
+                patch.object(mic, 'PREVIEW_SECONDS', 1), patch.object(mic, 'transcription_events', inference):
+            task = asyncio.create_task(mic.run_microphone_session(socket, engine, 'test', directory, 10_000_000,
+                                                                 diarize=diarize))
+            for frames in chunks:
+                done_preview.clear()
+                await socket.feed({'bytes': b'\x10\x00' * frames})
+                await asyncio.wait_for(done_preview.wait(), 2)
+            await socket.feed({'bytes': b'\x10\x00' * stop_tail})
+            await socket.feed({'text': '{"type":"stop"}'})
+            await asyncio.wait_for(task, 2)
+            self.assertEqual(list(Path(directory).glob('*.wav')), [])
+        self.assertFalse(engine.active)
+        return decoded, socket.sent
+
+    async def test_plain_asr_previews_and_final_decode_each_sample_once(self):
+        decoded, sent = await self._run(False, [16000, 16000, 16000], 8000)
+        self.assertEqual(decoded, [16000, 16000, 16000, 8000])
+        self.assertEqual(sent[-1]['type'], 'transcript.done')
+        self.assertEqual(sent[-1]['text'], 'w16000 w16000 w16000 w8000')
+        self.assertEqual(sent[-1]['audio_bytes'], 56000 * 2)
+        partials = [e['text'] for e in sent if e['type'] == 'transcript.partial']
+        self.assertIn('w16000 w16000', partials)
+
+    async def test_diarized_previews_are_incremental_but_final_covers_recording(self):
+        decoded, sent = await self._run(True, [16000, 16000], 8000)
+        # Previews: only new audio. Final: one whole-recording SAA pass.
+        self.assertEqual(decoded, [16000, 16000, 40000])
+        self.assertEqual(sent[-1]['text'], 'w40000')
+        self.assertEqual(sent[-1]['speaker_scope'], 'recording')
+
+    def test_quiet_cut_lands_in_the_pause_near_the_window_end(self):
+        loud = b'\x00\x40' * 16000 * 5
+        pause_start = 16000 * 4 * 2
+        pcm = bytearray(loud)
+        pcm[pause_start:pause_start + 3200] = b'\x00' * 3200  # 100 ms silence at 4.0 s
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
+            recording = mic.PCMRecording(directory, 10_000_000)
+            try:
+                recording.append(bytes(pcm))
+                cut = recording.quiet_cut(0, len(pcm))
+                self.assertEqual(cut % 2, 0)
+                self.assertGreaterEqual(cut, pause_start)
+                self.assertLess(cut, pause_start + 3200)
+                # Short windows are never cut.
+                self.assertEqual(recording.quiet_cut(0, 3 * 32000), 3 * 32000)
+                with wave.open(recording.snapshot(len(pcm), cut)) as audio:
+                    self.assertEqual(audio.getnframes(), (len(pcm) - cut) // 2)
+            finally:
+                recording.close()
+
 
 if __name__ == '__main__':
     unittest.main()
