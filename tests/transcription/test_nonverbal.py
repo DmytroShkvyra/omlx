@@ -54,6 +54,7 @@ class StreamTests(unittest.TestCase):
                     parts = [stream.feed(raw[i:i + size]) for i in range(0, len(raw), size)]
                     parts.append(stream.feed('', final=True))
                     joined = ''.join(parts)
+                    self.assertEqual(joined, expected, size)  # same spacing as rendering at once
                     self.assertNotIn('<', joined, (size, joined))
                     self.assertIn('[сміх]', joined)
                     self.assertEqual('[спокійно]' in joined, styles)
@@ -133,7 +134,7 @@ class MicTests(unittest.IsolatedAsyncioTestCase):
 
         async def inference(engine, path, *args, **kwargs):
             try:
-                seen.append(kwargs.get('nonverbal', False))
+                seen.append((kwargs.get('sounds', False), kwargs.get('styles', False)))
                 yield 'data: ' + json.dumps({'type': 'transcript.text.done', 'text': 'x [сміх]', 'segments': []})
             finally:
                 Path(path).unlink(missing_ok=True)
@@ -144,8 +145,8 @@ class MicTests(unittest.IsolatedAsyncioTestCase):
             await socket.q.put({'text': '{"type":"stop"}'})
             await asyncio.wait_for(mic.run_microphone_session(socket, Engine(), 'm', directory, 10_000_000,
                                                               diarize=True, nonverbal=True), 2)
-        self.assertEqual(seen, [True])
-        self.assertTrue(sent[0]['nonverbal'])
+        self.assertEqual(seen, [(True, True)])  # legacy nonverbal = sounds + styles
+        self.assertTrue(sent[0]['sounds'] and sent[0]['styles'])
         self.assertEqual(sent[-1]['text'], 'x [сміх]')
 
 

@@ -30,9 +30,12 @@ async def microphone_diarization(websocket: WebSocket):
             raise ValueError('language має бути рядком.')
         diarize = start.get('diarize', True)
         translate = start.get('translate', False)
-        nonverbal = start.get('nonverbal', False)
-        if type(diarize) is not bool or type(translate) is not bool or type(nonverbal) is not bool:
-            raise ValueError('diarize, translate та nonverbal мають бути JSON true або false.')
+        flags = {name: start.get(name, False) for name in ('nonverbal', 'sounds', 'styles', 'raw_tags')}
+        if type(diarize) is not bool or type(translate) is not bool or any(
+                type(value) is not bool for value in flags.values()):
+            raise ValueError('diarize, translate, sounds, styles та raw_tags мають бути JSON true або false.')
+        sounds = flags['sounds'] or flags['nonverbal']
+        styles = flags['styles'] or flags['nonverbal']
         target_language = str(start.get('target_language', 'Ukrainian') or 'Ukrainian')
         translation_model = start.get('translation_model')
         translation_context = start.get('translation_context', '')
@@ -56,7 +59,7 @@ async def microphone_diarization(websocket: WebSocket):
                 audio._max_audio_upload_bytes(), language=language,
                 diarize=diarize, translate=translate, target_language=target_language,
                 translation_model=translation_model, translation_context=translation_context, visual=visual,
-                nonverbal=nonverbal)
+                sounds=sounds, styles=styles, raw_tags=flags['raw_tags'])
         with contextlib.suppress(Exception):
             await websocket.close(code=1000)
     except Exception as exc:

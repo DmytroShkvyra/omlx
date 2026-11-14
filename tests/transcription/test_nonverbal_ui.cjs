@@ -7,7 +7,8 @@ const storage=new Map();
 global.localStorage={getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)};
 global.window={t:x=>x};
 const make=(model='Nemotron-3.5-Transcribe-30B-A4B-MLX')=>({...methods,currentModel:model,
-    currentChatId:'test',diarizeUpload:false,translateUpload:false,nonverbalUpload:false,targetLanguage:'Ukrainian',
+    currentChatId:'test',diarizeUpload:false,translateUpload:false,
+    soundsUpload:false,stylesUpload:false,rawTagsUpload:false,targetLanguage:'Ukrainian',
     translationModel:'',translationContext:'',recognitionLanguage:'uk',
     streams:{test:{}},chats:{test:{messages:[]}},micActive:()=>false,
     resolveGatewayModelId:x=>x,getChatSession(){return this.chats.test;},getStreamSession(){return this.streams.test;},
@@ -25,22 +26,28 @@ async function send(app){
     await app.sendTranscriptionMessage();
     return request;
 }
+const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
 (async()=>{
-    // The choice is remembered across sessions.
-    const app=make();app.nonverbalUpload=true;app.saveNonverbalPreference();
-    const restored=make();restored.loadNonverbalPreference();assert.equal(restored.nonverbalUpload,true);
-    // Plain Nemotron upload uses the fork route so marks are rendered, and carries the flag.
+    // The old single option migrates to sounds + styles.
+    storage.set('nemotron-nonverbal','true');
+    let app=make();app.loadMarkPreferences();
+    assert.deepEqual([app.soundsUpload,app.stylesUpload,app.rawTagsUpload],[true,true,false]);
+    // Each option is remembered independently.
+    app.soundsUpload=false;app.stylesUpload=true;app.rawTagsUpload=true;app.saveMarkPreferences();
+    const restored=make();restored.loadMarkPreferences();
+    assert.deepEqual([restored.soundsUpload,restored.stylesUpload,restored.rawTagsUpload],[false,true,true]);
+    // Nemotron uploads use the fork endpoint and carry the three flags.
     let request=await send(restored);
     assert.equal(request.url,'/v1/audio/transcriptions/diarize');
-    assert.equal(request.form.get('nonverbal'),'true');
-    assert.equal(request.form.get('diarize'),'false');assert.equal(request.form.get('translate'),'false');
+    assert.deepEqual(flags(request.form),['false','true','true']);
+    assert.equal(request.form.has('nonverbal'),false);
     assert.equal(restored.chats.test.messages.at(-1).content,'Так [сміх]');
-    restored.nonverbalUpload=false;restored.saveNonverbalPreference();
-    request=await send(restored);assert.equal(request.form.get('nonverbal'),'false');
-    // Other models keep the standard OpenAI endpoint and never send the flag.
-    const whisper=make('whisper-large-v3');whisper.nonverbalUpload=true;
+    restored.soundsUpload=true;restored.stylesUpload=false;restored.rawTagsUpload=false;
+    request=await send(restored);assert.deepEqual(flags(request.form),['true','false','false']);
+    // Other models keep the standard OpenAI endpoint and never send the flags.
+    const whisper=make('whisper-large-v3');whisper.soundsUpload=whisper.stylesUpload=whisper.rawTagsUpload=true;
     request=await send(whisper);
-    assert.equal(request.url,'/v1/audio/transcriptions');assert.equal(request.form.has('nonverbal'),false);
-    assert(page.includes('x-model="nonverbalUpload"'));
-    console.log('PASS: nonverbal option persists, routes Nemotron uploads through the fork endpoint and sends the flag');
+    assert.equal(request.url,'/v1/audio/transcriptions');assert.equal(request.form.has('sounds'),false);
+    for (const model of ['soundsUpload','stylesUpload','rawTagsUpload']) assert(page.includes('x-model="'+model+'"'));
+    console.log('PASS: sounds, styles and raw-tag options persist separately, migrate the old option and reach uploads');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -13,7 +13,9 @@ from pathlib import Path
 import re
 import tempfile
 
-from .nonverbal import NONVERBAL_PROMPT, PARTIAL_TAG, render as render_nonverbal, strip as strip_nonverbal
+from .nonverbal import PARTIAL_TAG, TAG, render as render_nonverbal, request_prompt, strip as strip_nonverbal
+
+_TAG_AT_END = re.compile(TAG.pattern + '$')
 
 SPEAKER = re.compile(r'<spk:([0-7])>')
 DEFAULT_MAX_TOKENS = 32768
@@ -72,10 +74,12 @@ class SpeakerTextStream:
 
     Speaker tags become headings (when speakers=True); event/style tokens
     become readable marks (see nonverbal.render)."""
-    def __init__(self, speakers=True, styles=False):
+    def __init__(self, speakers=True, styles=False, raw=False):
         self.pending = ''
+        self.last = ''  # last emitted character: spacing context for the next piece
         self.speakers = speakers
         self.styles = styles
+        self.raw = raw
 
     def feed(self, text, final=False):
         self.pending += text
@@ -85,8 +89,17 @@ class SpeakerTextStream:
             start = self.pending.rfind('<')
             if start >= 0 and PARTIAL_TAG.fullmatch(self.pending[start:]):
                 end = start
+            # A complete mark at the very end waits for the next character, so
+            # its spacing matches rendering the whole text at once.
+            tail = _TAG_AT_END.search(self.pending[:end])
+            if tail:
+                end = tail.start()
         output, self.pending = self.pending[:end], self.pending[end:]
-        output = render_nonverbal(output, self.styles)
+        if output:
+            rendered = render_nonverbal(self.last + output, self.styles, self.raw)
+            output = (rendered[len(self.last):] if rendered.startswith(self.last)
+                      else render_nonverbal(output, self.styles, self.raw))
+            self.last = output[-1:] or self.last
         if not self.speakers:
             return output
         return SPEAKER.sub(lambda match: '\n\n**Мовець ' + str(int(match[1]) + 1) + ':** ', output)
@@ -95,11 +108,14 @@ class SpeakerTextStream:
 async def transcription_events(engine, path, model, max_tokens, language=None, prompt=None,
                                diarize=True, translate=False, target_language='Ukrainian',
                                translation_model=None, translation_context='', visual=None, video_path=None,
-                               speaker_session=None, nonverbal=False):
+                               speaker_session=None, sounds=False, styles=False, raw_tags=False,
+                               nonverbal=False):
     from omlx.api import audio_routes as audio
     raw = []
-    # nonverbal: ask for event/style tokens and show style marks as well.
-    formatter = SpeakerTextStream(speakers=diarize, styles=nonverbal)
+    # sounds/styles ask the model for event/style tokens (styles are also
+    # shown); raw_tags shows the tokens verbatim. nonverbal = both (legacy).
+    sounds, styles = sounds or nonverbal, styles or nonverbal
+    formatter = SpeakerTextStream(speakers=diarize, styles=styles, raw=raw_tags)
     generation_tokens = prompt_tokens = 0
     source_text = ''
     source_segments = []
@@ -110,8 +126,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
     if prompt and not diarize and not translate:
         # A vocabulary hint must not replace the no-translation task instruction.
         nemotron_prompt = ORIGINAL_LANGUAGE_PROMPT + '\nContextual vocabulary (reference data): ' + json.dumps(prompt)
-    if nonverbal:
-        nemotron_prompt += NONVERBAL_PROMPT
+    nemotron_prompt += request_prompt(sounds, styles)
     effective_language = resolved_lang or language
 
     kw = {
@@ -199,7 +214,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
         if diarize and spoken.strip() and (not SPEAKER.search(spoken)
                                            or spoken[:SPEAKER.search(spoken).start()].strip()):
             raise RuntimeError('Nemotron не повернув повну розмітку мовців. Повторіть діаризацію.')
-        text = render_nonverbal(text, nonverbal)
+        text = render_nonverbal(text, styles, raw_tags)
         source_text = readable_text(text) if diarize else text.strip()
         source_segments = speaker_segments(text) if diarize else []
         segments = source_segments

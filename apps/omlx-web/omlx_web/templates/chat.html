@@ -2038,7 +2038,7 @@
                         </template>
                     </div>
                     <div x-show="/nemotron.*transcribe/i.test(currentModel || '')" x-cloak
-                        id="nemotron-capture-settings" x-init="loadNonverbalPreference()" class="px-3 pt-2 text-xs flex flex-col gap-1.5"
+                        id="nemotron-capture-settings" x-init="loadMarkPreferences()" class="px-3 pt-2 text-xs flex flex-col gap-1.5"
                         style="color:var(--text-secondary);max-height:min(38vh,320px);min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable">
                         <div class="flex flex-wrap items-center gap-4">
                             <label class="flex items-center gap-2 cursor-pointer">
@@ -2050,9 +2050,19 @@
                                 <span>Перекладати</span>
                             </label>
                             <label class="flex items-center gap-2 cursor-pointer"
-                                title="Модель завжди позначатиме звуки (сміх, кашель, вдих, паузи) та манеру мовлення (спокійно, здивовано, роздратовано…). Без цього показуються лише звуки, які модель позначить сама.">
-                                <input type="checkbox" x-model="nonverbalUpload" @change="saveNonverbalPreference()" :disabled="isCurrentChatStreaming()">
-                                <span>Звуки та манера мовлення</span>
+                                title="Просити модель завжди позначати звуки: [сміх], [кашель], [вдих], [пауза]… Без цього показуються лише звуки, які модель позначила сама.">
+                                <input type="checkbox" x-model="soundsUpload" @change="saveMarkPreferences()" :disabled="isCurrentChatStreaming()">
+                                <span>Звуки</span>
+                            </label>
+                            <label class="flex items-center gap-2 cursor-pointer"
+                                title="Просити модель позначати манеру мовлення й показувати її: [спокійно], [здивовано], [роздратовано]… Без цього позначки манери приховуються. Ця модель ставить їх рідко.">
+                                <input type="checkbox" x-model="stylesUpload" @change="saveMarkPreferences()" :disabled="isCurrentChatStreaming()">
+                                <span>Манера мовлення</span>
+                            </label>
+                            <label class="flex items-center gap-2 cursor-pointer"
+                                title="Показувати мітки звуків і манери точно так, як їх видала модель, наприклад <ev:laughter>, замість [сміх]. Мовці все одно показуються як «Мовець N».">
+                                <input type="checkbox" x-model="rawTagsUpload" @change="saveMarkPreferences()" :disabled="isCurrentChatStreaming()">
+                                <span>Сирі мітки</span>
                             </label>
                             <div class="flex items-center gap-1.5">
                                 <span style="color:var(--text-tertiary)">Мова мовлення:</span>
@@ -3095,8 +3105,10 @@
             micSession: null,            // { ws, audioContext, mediaStream, workletNode, chatId } | null
             diarizeUpload: false,
             translateUpload: false,
-            // Fork: ask Nemotron for [сміх]/[кашель]… and speaking-style marks; remembered.
-            nonverbalUpload: false,
+            // Fork: Nemotron non-speech/style marks, each option remembered.
+            soundsUpload: false,     // ask for [сміх]/[кашель]… on every request
+            stylesUpload: false,     // ask for and show speaking-style marks
+            rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
             targetLanguage: 'Ukrainian',
             // Fork fix: live boundary chunks and file segments were each
             // auto-detecting language independently (language=None), so a
@@ -6415,14 +6427,33 @@
         } catch (e) { /* Current settings still work without persistent storage. */ }
     },
 
-    loadNonverbalPreference() {
-        try { this.nonverbalUpload = localStorage.getItem('nemotron-nonverbal') === 'true'; }
-        catch (e) { /* Storage may be unavailable in private browsing. */ }
+    loadMarkPreferences() {
+        try {
+            const saved = JSON.parse(localStorage.getItem('nemotron-marks') || 'null');
+            if (saved && typeof saved === 'object') {
+                this.soundsUpload = saved.sounds === true;
+                this.stylesUpload = saved.styles === true;
+                this.rawTagsUpload = saved.raw === true;
+            } else if (localStorage.getItem('nemotron-nonverbal') === 'true') {
+                // The earlier single option meant sounds and styles together.
+                this.soundsUpload = this.stylesUpload = true;
+            }
+        } catch (e) { /* Storage may be unavailable in private browsing. */ }
     },
 
-    saveNonverbalPreference() {
-        try { localStorage.setItem('nemotron-nonverbal', this.nonverbalUpload ? 'true' : 'false'); }
-        catch (e) { /* The current choice still applies without persistent storage. */ }
+    saveMarkPreferences() {
+        try {
+            localStorage.setItem('nemotron-marks', JSON.stringify({
+                sounds: !!this.soundsUpload, styles: !!this.stylesUpload, raw: !!this.rawTagsUpload,
+            }));
+        } catch (e) { /* The current choice still applies without persistent storage. */ }
+    },
+
+    markOptions() {
+        // Snapshot at send/start: later checkbox changes do not affect a running request.
+        const nemotron = /nemotron.*transcribe/i.test(this.currentModel || '');
+        return { sounds: nemotron && !!this.soundsUpload, styles: nemotron && !!this.stylesUpload,
+                 rawTags: nemotron && !!this.rawTagsUpload };
     },
 
     async loadTranslationModels() {
@@ -6672,7 +6703,7 @@
         const audio = this.uploadAudio;
         const diarize = !!this.diarizeUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
         const translate = !!this.translateUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
-        const nonverbal = !!this.nonverbalUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
+        const marks = this.markOptions();
         const targetLanguage = this.targetLanguage || 'Ukrainian';
         const translationModel = this.translationModel || '';
         const translationContext = this.translationContext || '';
@@ -6711,7 +6742,7 @@
             filename: audio.filename,
             diarize,
             translate,
-            nonverbal,
+            marks,
             targetLanguage,
             language,
             translationModel,
@@ -6721,7 +6752,7 @@
         });
     },
 
-    async streamTranscription({ chatId, model, file, filename, diarize = false, translate = false, nonverbal = false, targetLanguage = 'Ukrainian', language = null, translationModel = '', translationContext = '', visualEnabled = false, visionModel = '', visualFrames = [], speakerLabels = {}, frameSelection = 'uniform' }) {
+    async streamTranscription({ chatId, model, file, filename, diarize = false, translate = false, marks = {}, targetLanguage = 'Ukrainian', language = null, translationModel = '', translationContext = '', visualEnabled = false, visionModel = '', visualFrames = [], speakerLabels = {}, frameSelection = 'uniform' }) {
         const chatSession = this.getChatSession(chatId, true);
         const stream = this.getStreamSession(chatId, true);
         const requestModel = this.resolveGatewayModelId(model);
@@ -6767,7 +6798,9 @@
             form.append('max_tokens', '32768');
             form.append('diarize', diarize ? 'true' : 'false');
             form.append('translate', translate ? 'true' : 'false');
-            form.append('nonverbal', nonverbal ? 'true' : 'false');
+            form.append('sounds', marks.sounds ? 'true' : 'false');
+            form.append('styles', marks.styles ? 'true' : 'false');
+            form.append('raw_tags', marks.rawTags ? 'true' : 'false');
             form.append('target_language', targetLanguage);
             if (translate) {
                 form.append('translation_model', translationModel);
@@ -6946,7 +6979,7 @@
 
         const diarize = !!this.diarizeUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
         const translate = !!this.translateUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
-        const nonverbal = !!this.nonverbalUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
+        const marks = this.markOptions();
         const targetLanguage = this.targetLanguage || 'Ukrainian';
         const language = this.recognitionLanguage || null;
         const translationModel = this.translationModel || '';
@@ -7012,7 +7045,7 @@
             ws,
             diarize,
             translate,
-            nonverbal,
+            marks,
             targetLanguage,
             language,
             translationModel,
@@ -7072,7 +7105,9 @@
                 api_key: this.getApiKey(),
                 diarize: session.diarize,
                 translate: session.translate,
-                nonverbal: !!session.nonverbal,
+                sounds: !!session.marks?.sounds,
+                styles: !!session.marks?.styles,
+                raw_tags: !!session.marks?.rawTags,
                 target_language: session.targetLanguage,
                 language: session.language,
                 translation_model: session.translationModel,

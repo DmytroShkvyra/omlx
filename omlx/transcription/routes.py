@@ -46,6 +46,9 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                   diarize: str = Form("true"),
                   translate: str = Form("false"),
                   nonverbal: str = Form("false"),
+                  sounds: str = Form("false"),
+                  styles: str = Form("false"),
+                  raw_tags: str = Form("false"),
                   target_language: str = Form("Ukrainian"),
                   translation_model: str = Form('', max_length=512),
                   translation_context: str = Form('', max_length=6000),
@@ -72,7 +75,10 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
     path = None
     is_diarize = str(diarize).lower() in ("true", "1", "yes")
     is_translate = str(translate).lower() in ("true", "1", "yes")
-    is_nonverbal = str(nonverbal).lower() in ("true", "1", "yes")
+    is_nonverbal = str(nonverbal).lower() in ("true", "1", "yes")  # legacy: sounds + styles
+    marks = {'sounds': is_nonverbal or str(sounds).lower() in ("true", "1", "yes"),
+             'styles': is_nonverbal or str(styles).lower() in ("true", "1", "yes"),
+             'raw_tags': str(raw_tags).lower() in ("true", "1", "yes")}
     target_lang = (target_language or "Ukrainian").strip()
     visual = None
     try:
@@ -110,7 +116,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                                           diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                           translation_model=translation_model, translation_context=translation_context,
                                           visual=visual, video_path=path if visual is not None and is_video else None,
-                                          nonverbal=is_nonverbal)
+                                          **marks)
             first = await events.__anext__()
             response = StreamingResponse(audio._stream_with_prefetched_chunk(first, events),
                 media_type='text/event-stream',
@@ -124,7 +130,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                                                diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                                translation_model=translation_model, translation_context=translation_context,
                                                visual=visual, video_path=path if visual is not None and is_video else None,
-                                               nonverbal=is_nonverbal):
+                                               **marks):
             payload = json.loads(event.removeprefix('data: '))
             if payload['type'] == 'error':
                 raise HTTPException(500, detail=payload['error']['message'])
