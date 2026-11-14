@@ -18,6 +18,7 @@ Measured against the whole-recording pass on a 2-speaker meeting with 15 s
 chunks: 94-96 % word-level speaker agreement, versus 58-74 % with a fresh
 state per chunk (.artifacts/speaker-continuity).
 """
+import copy
 import re
 
 import numpy as np
@@ -96,6 +97,26 @@ class StreamingSpeakerSession:
     def relabel(self, text):
         return relabel(text, self.last_probs)
 
+    def checkpoint(self):
+        """Snapshot before a chunk that may be decoded again (unfinished sentence).
+
+        streaming_step only rebinds state fields to new immutable MLX arrays,
+        so a shallow copy keeps the earlier speaker cache and FIFO intact."""
+        return copy.copy(self.state), self.tail, self.last_probs, self.chunks, self.model_id
+
+    def restore(self, snapshot):
+        self.state, self.tail, self.last_probs, self.chunks, self.model_id = snapshot
+
+    def set_tail_pcm16(self, data):
+        """Left context for the next chunk: the audio just before it (PCM16 mono).
+
+        Used when a decode ran past the point where the next chunk starts, so
+        the ASR left context stays contiguous with that chunk."""
+        samples = np.frombuffer(data, dtype='<i2').astype(np.float32) / 32768.0
+        group = getattr(self, 'group', 0) or 1
+        keep = len(samples) // group * group
+        self.tail = samples[len(samples) - keep:].copy() if keep else np.zeros(0, dtype=np.float32)
+
     def encode(self, model, samples):
         """Audio embeddings for samples; advances the persistent speaker state."""
         import mlx.core as mx
@@ -143,7 +164,7 @@ class StreamingSpeakerSession:
             probabilities.append(np.array(probs[0].astype(mx.float32)))
         if not outputs:
             raise ValueError('Expected nonempty mono audio at the model sample rate')
-        group = hop * factor
+        group = self.group = hop * factor
         keep = min(int(self.left_seconds * model.sample_rate), len(audio)) // group * group
         self.tail = audio[len(audio) - keep:].copy() if keep else np.zeros(0, dtype=np.float32)
         self.last_probs = np.concatenate(probabilities, axis=0)

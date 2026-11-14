@@ -3,7 +3,8 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const page = require('node:fs').readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/templates/chat.html'),'utf8');
 const a=page.indexOf('    async startMicTranscription()'),b=page.indexOf('    formatRecordingTime(secs)',a);
-const methods=Function('return ({'+page.slice(a,b)+'})')();
+const m=page.indexOf('    markOptions()'),n=page.indexOf('    async loadTranslationModels()',m);
+const methods=Function('return ({'+page.slice(a,b)+page.slice(m,n)+'})')();
 // Use the actual shipped Alpine runtime. Plain-object mocks missed this bug.
 const alpineSource = fs.readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/static/js/alpine.min.js'), 'utf8');
 const sandbox = {window:{Element:class{}}, document:{addEventListener(){},createElement(){return{};}},
@@ -200,16 +201,18 @@ function fixture({hangingModule=false,diarize=false,translate=false,visual=false
 
  // Non-speech/style marks requested for the whole session
  f=fixture({diarize:true});
- f.app.nonverbalUpload=true;
+ f.app.soundsUpload=true;f.app.rawTagsUpload=true;
  await f.start();await f.event({type:'ready'});f.audio();
- f.app.nonverbalUpload=false;
- const nonverbalStart=JSON.parse(f.ws.sent[0]);
- assert.equal(nonverbalStart.nonverbal,true);assert.equal(nonverbalStart.diarize,true);
+ f.app.soundsUpload=false;f.app.stylesUpload=true;f.app.rawTagsUpload=false;
+ const marksStart=JSON.parse(f.ws.sent[0]);
+ assert.deepEqual([marksStart.sounds,marksStart.styles,marksStart.raw_tags],[true,false,true]);
+ assert.equal(marksStart.diarize,true);
  await f.app.stopMicTranscription();
  await f.event({type:'transcript.done',text:'Так [сміх]'});f.assertStopped();
  f=fixture({diarize:true});await f.start();
- assert.equal(JSON.parse(f.ws.sent[0]).nonverbal,false);
- console.log('PASS: mic start sends the nonverbal choice locked at start');
+ const plainStart=JSON.parse(f.ws.sent[0]);
+ assert.deepEqual([plainStart.sounds,plainStart.styles,plainStart.raw_tags],[false,false,false]);
+ console.log('PASS: mic start sends the sounds/styles/raw-tags choices locked at start');
 
  f=fixture({diarize:true,translate:true,visual:true});await f.start();await f.event({type:'ready'});f.audio();
  const visualStart=JSON.parse(f.ws.sent[0]);

@@ -10,9 +10,25 @@ Previews now decode only the audio added since the previous preview, cut at
 a pause, and append the result to the already committed text. The final pass
 after Stop still covers the whole recording where cross-chunk consistency
 matters (speaker IDs, translation); plain ASR reuses the committed chunks.
+
+Fork modification (#sentence-commit): every non-visual session is scheduled
+by SpeechBoundary, whose pause length and loudness adapt to the speaker and
+room. Text is committed only at a confirmed sentence end. A window decoded
+on its own always looks finished (the model closes it with a period), so a
+preview stays provisional until the next preview decodes the same audio plus
+the new audio: if the earlier window's last word is still followed by
+sentence-final punctuation, that boundary is real and the text up to it is
+committed; otherwise the window keeps growing. After MAX_PENDING_SECONDS
+the window is cut at the previous preview's pause even without a sentence
+end, so re-decoding stays bounded. Provisional text is always shown.
+
+Measured on two real recordings (5 min each) against the whole-recording
+transcript: 44-65 % of commit boundaries fall on a sentence end, versus
+24-26 % with the earlier fixed 0.6 s pause (a sentence end is ~6 % of words).
 """
 import asyncio
 import contextlib
+import difflib
 import json
 import re
 from pathlib import Path
@@ -26,7 +42,9 @@ from .speech_boundary import SpeechBoundary
 
 SAMPLE_RATE = 16000
 BYTES_PER_SECOND = SAMPLE_RATE * 2
-PREVIEW_SECONDS = 15
+PREVIEW_SECONDS = 15  # visual sessions without translation (whole-recording passes)
+LIVE_MAX_SECONDS = 8  # continuous speech without a pause still previews this often
+MAX_PENDING_SECONDS = 25  # an unfinished sentence is committed anyway after this much audio
 TRANSLATION_SECONDS = 4
 TRANSLATION_SILENCE_SECONDS = .6
 # A preview chunk is cut at the quietest 20 ms frame inside its last
@@ -36,6 +54,68 @@ QUIET_SEARCH_SECONDS = 2
 MIN_CUT_WINDOW_SECONDS = 4
 # Nemotron rejects audio shorter than one STFT hop; ignore crumbs this small.
 MIN_DECODE_BYTES = BYTES_PER_SECOND // 10
+# Trailing [сміх]-style marks, inline-code raw tags and closing quotes/brackets
+# do not hide a sentence end.
+_CODE = chr(96)
+_TRAILING_MARKS = re.compile(r'(?:\s|\[[^\[\]\n]{1,40}\]|' + _CODE + '[^' + _CODE + r'\n]{1,60}' + _CODE + ')+$')
+_SENTENCE_END = re.compile(r'[.!?…]["»”’)\]]*$')
+
+
+_HEADING = re.compile(r'\*\*Мовець \d+[^*\n]*:\*\*')
+_SKIP = re.compile(r'\*\*Мовець \d+[^*\n]*:\*\*|\[[^\[\]\n]{1,40}\]|' + _CODE + '[^' + _CODE + r'\n]{1,60}' + _CODE)
+_WORD = re.compile(r"[\w'’-]+")
+_END_PUNCT = re.compile(r'^[^\w]*?[.!?…]["»”’)\]]*')
+
+
+def ends_sentence(text):
+    return bool(_SENTENCE_END.search(_TRAILING_MARKS.sub('', text or '')))
+
+
+def _words(text):
+    """[(lowercase word, start, end)] ignoring speaker headings and marks."""
+    masked = _SKIP.sub(lambda m: ' ' * len(m[0]), text)
+    return [(m[0].lower(), m.start(), m.end()) for m in _WORD.finditer(masked)]
+
+
+def confirmed_split(previous, current, require_end=True):
+    """Character index in current where previous's audio ends at a sentence end, else None.
+
+    previous: text of window [start, e1); current: text of [start, e2), e2 > e1.
+    The boundary is confirmed when previous's last word, aligned in current,
+    is followed there by sentence-final punctuation and by more words.
+    require_end=False returns that position even without punctuation."""
+    old, new = _words(previous), _words(current)
+    if len(old) < 2 or len(new) <= len(old) // 2:
+        return None
+    matcher = difflib.SequenceMatcher(a=[w for w, _, _ in old], b=[w for w, _, _ in new], autojunk=False)
+    pairs = [(block.a + k, block.b + k) for block in matcher.get_matching_blocks() for k in range(block.size)]
+    if len(pairs) < 0.7 * len(old):
+        return None  # the two decodes disagree too much to trust any boundary
+    tail = [(i, j) for i, j in pairs if i >= len(old) - 2]
+    if not tail:
+        return None
+    i, j = tail[-1]
+    if i != len(old) - 1:
+        j += len(old) - 1 - i  # previous's last word was transcribed differently
+    if j >= len(new) - 1:
+        return None  # nothing after it yet: the sentence end is not confirmed
+    gap = current[new[j][2]:new[j + 1][1]]
+    match = _END_PUNCT.match(gap)
+    if not match or _HEADING.search(gap[:match.end()]):
+        if require_end:
+            return None
+        trailing = re.match(r'[^\w*\[\n' + _CODE + ']*', gap)  # keep commas/punctuation with the word
+        return new[j][2] + trailing.end()
+    return new[j][2] + match.end()
+
+
+def split_turn(text, index):
+    """Split readable text; a remainder continuing a speaker turn keeps its heading."""
+    head, rest = text[:index], text[index:]
+    headings = _HEADING.findall(head)
+    if headings and rest.strip() and not _HEADING.match(rest.strip()):
+        rest = headings[-1] + ' ' + rest.strip()
+    return head.rstrip(), rest.strip()
 
 
 class PCMRecording:
@@ -115,12 +195,17 @@ class PCMRecording:
 async def run_microphone_session(websocket, engine, model, directory, max_bytes, language=None,
                                  diarize=True, translate=False, target_language="Ukrainian",
                                  translation_model=None, translation_context='', visual=None,
-                                 nonverbal=False):
+                                 sounds=False, styles=False, raw_tags=False, nonverbal=False):
+    sounds, styles = sounds or nonverbal, styles or nonverbal
     if translate:
         from .translation import translation_options
         translation_model, translation_context = translation_options(translation_model, translation_context)
     recording = PCMRecording(directory, max_bytes)
-    boundary = SpeechBoundary(SAMPLE_RATE, TRANSLATION_SECONDS, TRANSLATION_SILENCE_SECONDS) if translate else None
+    # Visual sessions without translation keep fixed-interval whole-recording passes.
+    boundary = (SpeechBoundary(SAMPLE_RATE, TRANSLATION_SECONDS if translate else LIVE_MAX_SECONDS,
+                               TRANSLATION_SILENCE_SECONDS)
+                if translate or visual is None else None)
+    marks = {'sounds': sounds, 'styles': styles, 'raw_tags': raw_tags}
     changed = asyncio.Event()
     stopping = False
     client_gone = False
@@ -214,7 +299,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
     # across incremental previews. Visual sessions keep whole-recording passes.
     speaker_session = StreamingSpeakerSession() if diarize and visual is None else None
 
-    async def decode(start, size, prefix, report_seconds, session=None):
+    async def decode(start, size, prefix, report_seconds, session=None, stream_partials=True):
         """One model pass over audio bytes [start, size); partials include prefix."""
         snapshot = asyncio.create_task(asyncio.to_thread(recording.snapshot, size, start))
         try:
@@ -228,7 +313,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                                       translation_model=translation_model, translation_context=translation_context,
                                       **({'visual': visual} if visual is not None else {}),
                                       **({'speaker_session': session} if session is not None else {}),
-                                      **({'nonverbal': True} if nonverbal else {}))
+                                      **{k: v for k, v in marks.items() if v})
         text = ''
         sent_at = 0
         result = None
@@ -243,7 +328,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                     raise RuntimeError(payload['error']['message'])
                 if payload['type'] == 'transcript.text.delta':
                     text += payload['delta']
-                    if time.monotonic() - sent_at >= 0.2:
+                    if stream_partials and time.monotonic() - sent_at >= 0.2:
                         await websocket.send_json({'type': 'transcript.partial', 'text': joined(prefix, text),
                             'provisional': True, 'audio_seconds': report_seconds})
                         sent_at = time.monotonic()
@@ -264,6 +349,10 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
         reuse_chunks = incremental and not diarize and not translate
         committed_size = 0
         committed_text = ''
+        # Provisional window [committed_size, pending_end) and its text: the
+        # sentence end is not confirmed yet, so it is decoded again next time.
+        pending_text, pending_end = '', 0
+        speaker_checkpoint = None  # streaming speaker state for decodes starting at committed_size
         last_size = 0  # scheduling: audio covered by the latest preview
         full_size = -1  # audio covered by the latest whole-recording pass
         last_visual_version = -1
@@ -299,19 +388,48 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                 return
 
             if not stopping and incremental:
-                # SpeechBoundary already schedules translation previews at pauses;
-                # fixed-interval previews pick the nearest pause themselves.
-                end = size if boundary is not None else await asyncio.to_thread(
+                # A pause trigger already ends in silence; continuous speech is
+                # cut at the quietest point near the end of the window.
+                end = size if due == 'silence' else await asyncio.to_thread(
                     recording.quiet_cut, committed_size, size)
-                if boundary is not None:
-                    boundary.snapshot_started(end)
+                boundary.snapshot_started(end)
                 await websocket.send_json({'type': 'status', 'detail': status_detail(),
                     'trigger': due, 'audio_seconds': end / BYTES_PER_SECOND})
+                if speaker_session is not None:
+                    if speaker_checkpoint is None:
+                        speaker_checkpoint = speaker_session.checkpoint()
+                    else:
+                        speaker_session.restore(speaker_checkpoint)  # re-decoding from committed_size
+                # While re-decoding an unfinished sentence keep showing it
+                # instead of letting a restarted decode shrink the preview.
                 chunk = await decode(committed_size, end, committed_text, end / BYTES_PER_SECOND,
-                                     session=speaker_session)
-                committed_text = appended(committed_text, chunk['text'])
-                committed_size = last_size = end
-                await websocket.send_json({'type': 'transcript.partial', 'text': committed_text,
+                                     session=speaker_session, stream_partials=not pending_text)
+                text = chunk['text']
+                split = confirmed_split(pending_text, text) if pending_text else None
+                if split is None and pending_text and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND:
+                    # Too long without a sentence end: cut at the previous pause anyway.
+                    split = confirmed_split(pending_text, text, require_end=False)
+                if not text.strip() or (split is None and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND):
+                    # An empty re-decode must not drop the text shown so far.
+                    committed_text = appended(committed_text, text if text.strip() else pending_text)
+                    committed_size, pending_text = end, ''
+                    speaker_checkpoint = None
+                elif split is not None:
+                    done_text, pending_text = split_turn(text, split)
+                    committed_text = appended(committed_text, done_text)
+                    committed_size, pending_end = pending_end, end
+                    if speaker_session is not None:
+                        # Speaker state already includes audio up to end (a few seconds
+                        # past committed_size; the voices repeat harmlessly). The ASR left
+                        # context must end exactly where the next decode starts.
+                        left = max(0, committed_size - int(speaker_session.left_seconds * BYTES_PER_SECOND))
+                        speaker_session.set_tail_pcm16(await asyncio.to_thread(recording.read, left, committed_size))
+                        speaker_checkpoint = speaker_session.checkpoint()
+                else:
+                    pending_text, pending_end = text, end
+                last_size = end
+                await websocket.send_json({'type': 'transcript.partial',
+                    'text': appended(committed_text, pending_text) if pending_text else committed_text,
                     'provisional': True, 'audio_seconds': end / BYTES_PER_SECOND})
             else:
                 # Whole-recording pass: the final result, or a visual preview.
@@ -371,11 +489,13 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
         processor = asyncio.create_task(process())
         receiver = asyncio.create_task(receive())
         await websocket.send_json({'type': 'ready', 'diarization': diarize, 'translation': translate,
-            'nonverbal': nonverbal,
+            'sounds': sounds, 'styles': styles, 'raw_tags': raw_tags,
             'target_language': target_language if translate else None,
             'sample_rate': SAMPLE_RATE,
-            'preview_seconds': TRANSLATION_SECONDS if translate else PREVIEW_SECONDS,
-            'silence_seconds': TRANSLATION_SILENCE_SECONDS if translate else None})
+            'preview_seconds': (TRANSLATION_SECONDS if translate else LIVE_MAX_SECONDS)
+                               if boundary is not None else PREVIEW_SECONDS,
+            'silence_seconds': TRANSLATION_SILENCE_SECONDS if boundary is not None else None,
+            'adaptive_pause': boundary is not None, 'sentence_commit': visual is None})
         try:
             await processor
         except asyncio.CancelledError:

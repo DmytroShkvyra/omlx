@@ -47,7 +47,7 @@ class BoundaryTests(unittest.TestCase):
 
 
 class StreamingBoundaryTests(unittest.IsolatedAsyncioTestCase):
-    async def run_trigger(self, chunks, expected):
+    async def run_trigger(self, chunks, expected, cut_seconds=0):
         socket, engine = Socket(), Engine()
         entered, proceed = asyncio.Event(), asyncio.Event()
         frames = []
@@ -71,7 +71,9 @@ class StreamingBoundaryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(entered.wait(), 2)
             statuses = [e for e in socket.sent if e.get('trigger')]
             self.assertEqual(statuses[0]['trigger'], expected)
-            self.assertEqual(frames[0], sum(map(len,chunks))//2)
+            # Continuous speech is cut at the quietest point of its last seconds.
+            self.assertLessEqual(frames[0], sum(map(len,chunks))//2)
+            self.assertGreaterEqual(frames[0], sum(map(len,chunks))//2 - cut_seconds*16000)
             # New words plus pause arrive while an earlier inference is running.
             tail = pcm(.3)+pcm(.6,False)
             await socket.feed({'bytes':tail})
@@ -92,4 +94,4 @@ class StreamingBoundaryTests(unittest.IsolatedAsyncioTestCase):
         await self.run_trigger([pcm(1),pcm(.6,False)],'silence')
 
     async def test_four_seconds_starts_translation_without_waiting_for_stop(self):
-        await self.run_trigger([pcm(4)],'max_interval')
+        await self.run_trigger([pcm(4)],'max_interval', cut_seconds=2)

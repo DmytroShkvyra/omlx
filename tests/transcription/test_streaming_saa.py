@@ -13,6 +13,7 @@ import numpy as np
 import omlx.transcription.microphone_diarization as mic
 from omlx.transcription.diarization import transcription_events
 from omlx.transcription.streaming_saa import StreamingSpeakerSession, relabel, speaker_mapping
+from tests.transcription.test_microphone_diarization import interval_previews
 
 ARTIFACTS = Path(__file__).resolve().parents[2] / '.artifacts/transcription-tests'
 ARTIFACTS.mkdir(parents=True, exist_ok=True)
@@ -137,7 +138,7 @@ class MicrophoneSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_session_for_previews_and_none_for_the_final_pass(self):
         socket, engine = Socket(), Engine()
         sessions, done_preview = [], asyncio.Event()
-        texts = iter(['\n\n**Мовець 1:** a b', '**Мовець 1:** c d\n\n**Мовець 2:** e', 'FINAL'])
+        texts = iter(['\n\n**Мовець 1:** a b.', '**Мовець 1:** c d.\n\n**Мовець 2:** e.', 'FINAL'])
 
         async def inference(engine, path, *args, speaker_session=None, **kwargs):
             try:
@@ -147,7 +148,7 @@ class MicrophoneSessionTests(unittest.IsolatedAsyncioTestCase):
                 Path(path).unlink(missing_ok=True)
                 done_preview.set()
 
-        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory, \
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory, interval_previews(), \
                 patch.object(mic, 'PREVIEW_SECONDS', 1), patch.object(mic, 'transcription_events', inference):
             task = asyncio.create_task(mic.run_microphone_session(socket, engine, 'm', directory, 10_000_000))
             for _ in range(2):
@@ -161,7 +162,7 @@ class MicrophoneSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sessions[2])
         partials = [e['text'] for e in socket.sent if e['type'] == 'transcript.partial']
         # The turn continuing across the chunk boundary keeps a single heading.
-        self.assertIn('**Мовець 1:** a b c d\n\n**Мовець 2:** e', partials)
+        self.assertIn('**Мовець 1:** a b. c d.\n\n**Мовець 2:** e.', partials)
         self.assertEqual(socket.sent[-1]['text'], 'FINAL')
 
     async def test_visual_sessions_do_not_use_streaming_speaker_state(self):

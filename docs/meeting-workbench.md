@@ -10,8 +10,9 @@ This fork of [jundot/omlx](https://github.com/jundot/omlx) starts from tag
   and a final pass that drains buffered audio when recording stops.
 - Separate text translation, Ukrainian by default, with a model selector and
   user-supplied terminology/context. Speaker IDs remain owned by the server.
-  Live translation is scheduled after 0.6 seconds of silence following speech,
-  or after 8 seconds of continuous speech. Scheduling uses the audio timeline;
+  Live translation is scheduled after an adaptive pause following speech
+  (0.6 s until the speaker's pauses are learned), or after 4 seconds of
+  continuous speech. Scheduling uses the audio timeline;
   inference already in progress finishes before the newest accumulated prefix
   is processed. Silent input alone does not repeatedly invoke translation.
   Stop always drains the complete received buffer, including a short final tail.
@@ -23,12 +24,21 @@ This fork of [jundot/omlx](https://github.com/jundot/omlx) starts from tag
   translation task runs. Both ordinary ASR and speaker-attributed ASR explicitly
   preserve the original spoken language, including Ukrainian and language switches.
 - Nemotron non-speech tokens are shown as short Ukrainian marks such as
-  [сміх], [кашель], [вдих] instead of raw <ev:*> tags; speaking-style tags are
-  dropped. The remembered option "Звуки та манера мовлення" asks the model for
-  these tokens on every request and also shows style marks such as [спокійно].
-  Events then appear reliably; this checkpoint emits style spans only rarely,
-  especially together with speaker attribution. Nemotron uploads always use
-  the fork endpoint so the marks are rendered there too.
+  [сміх], [кашель], [вдих] instead of raw <ev:*> tags. Three remembered
+  options: "Звуки" asks the model for these on every request; "Манера
+  мовлення" asks for speaking-style tokens and shows them, e.g. [спокійно]
+  (this checkpoint emits them rarely); "Сирі мітки" shows every token exactly
+  as emitted (as inline code) instead of the Ukrainian marks. Speaker tags are
+  always shown as speaker headings. Nemotron uploads always use the fork
+  endpoint so the marks are rendered there too.
+- Live microphone previews (without video context) are scheduled at pauses
+  whose length adapts to the speaker (a high percentile of recent pauses,
+  0.35-1.2 s) and whose loudness threshold follows the room's noise floor;
+  continuous speech still previews every 8 s (4 s with translation). Text is
+  committed only at a sentence end confirmed by the next, longer decode (a
+  window decoded alone always ends with a period); until then it is shown as
+  provisional and decoded again with the new audio. After 25 s without a
+  sentence end the text is cut at the previous pause.
 - Optional video/window context, visible speaker names, deduplicated name
   suggestions and manual label corrections.
 - File-time frame sampling: uniform pairs, codec keyframes, or meaningful
