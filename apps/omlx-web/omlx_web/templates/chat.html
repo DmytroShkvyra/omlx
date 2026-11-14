@@ -2038,7 +2038,7 @@
                         </template>
                     </div>
                     <div x-show="/nemotron.*transcribe/i.test(currentModel || '')" x-cloak
-                        id="nemotron-capture-settings" class="px-3 pt-2 text-xs flex flex-col gap-1.5"
+                        id="nemotron-capture-settings" x-init="loadNonverbalPreference()" class="px-3 pt-2 text-xs flex flex-col gap-1.5"
                         style="color:var(--text-secondary);max-height:min(38vh,320px);min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable">
                         <div class="flex flex-wrap items-center gap-4">
                             <label class="flex items-center gap-2 cursor-pointer">
@@ -2048,6 +2048,11 @@
                             <label class="flex items-center gap-2 cursor-pointer">
                                 <input type="checkbox" x-model="translateUpload" :disabled="isCurrentChatStreaming()">
                                 <span>Перекладати</span>
+                            </label>
+                            <label class="flex items-center gap-2 cursor-pointer"
+                                title="Модель завжди позначатиме звуки (сміх, кашель, вдих, паузи) та манеру мовлення (спокійно, здивовано, роздратовано…). Без цього показуються лише звуки, які модель позначить сама.">
+                                <input type="checkbox" x-model="nonverbalUpload" @change="saveNonverbalPreference()" :disabled="isCurrentChatStreaming()">
+                                <span>Звуки та манера мовлення</span>
                             </label>
                             <div class="flex items-center gap-1.5">
                                 <span style="color:var(--text-tertiary)">Мова мовлення:</span>
@@ -3090,6 +3095,8 @@
             micSession: null,            // { ws, audioContext, mediaStream, workletNode, chatId } | null
             diarizeUpload: false,
             translateUpload: false,
+            // Fork: ask Nemotron for [сміх]/[кашель]… and speaking-style marks; remembered.
+            nonverbalUpload: false,
             targetLanguage: 'Ukrainian',
             // Fork fix: live boundary chunks and file segments were each
             // auto-detecting language independently (language=None), so a
@@ -6408,6 +6415,16 @@
         } catch (e) { /* Current settings still work without persistent storage. */ }
     },
 
+    loadNonverbalPreference() {
+        try { this.nonverbalUpload = localStorage.getItem('nemotron-nonverbal') === 'true'; }
+        catch (e) { /* Storage may be unavailable in private browsing. */ }
+    },
+
+    saveNonverbalPreference() {
+        try { localStorage.setItem('nemotron-nonverbal', this.nonverbalUpload ? 'true' : 'false'); }
+        catch (e) { /* The current choice still applies without persistent storage. */ }
+    },
+
     async loadTranslationModels() {
         if (this.translationModelsLoading) return;
         this.translationModelsLoading = true;
@@ -6655,6 +6672,7 @@
         const audio = this.uploadAudio;
         const diarize = !!this.diarizeUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
         const translate = !!this.translateUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
+        const nonverbal = !!this.nonverbalUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
         const targetLanguage = this.targetLanguage || 'Ukrainian';
         const translationModel = this.translationModel || '';
         const translationContext = this.translationContext || '';
@@ -6693,6 +6711,7 @@
             filename: audio.filename,
             diarize,
             translate,
+            nonverbal,
             targetLanguage,
             language,
             translationModel,
@@ -6702,7 +6721,7 @@
         });
     },
 
-    async streamTranscription({ chatId, model, file, filename, diarize = false, translate = false, targetLanguage = 'Ukrainian', language = null, translationModel = '', translationContext = '', visualEnabled = false, visionModel = '', visualFrames = [], speakerLabels = {}, frameSelection = 'uniform' }) {
+    async streamTranscription({ chatId, model, file, filename, diarize = false, translate = false, nonverbal = false, targetLanguage = 'Ukrainian', language = null, translationModel = '', translationContext = '', visualEnabled = false, visionModel = '', visualFrames = [], speakerLabels = {}, frameSelection = 'uniform' }) {
         const chatSession = this.getChatSession(chatId, true);
         const stream = this.getStreamSession(chatId, true);
         const requestModel = this.resolveGatewayModelId(model);
@@ -6741,15 +6760,21 @@
             form.append('visual_frames', JSON.stringify(frameIndex));
             form.append('speaker_labels', JSON.stringify(speakerLabels));
         }
-        if (diarize || translate || visualInput) {
+        // Nemotron always uses the fork route (like the microphone): it keeps the
+        // original language and turns event/style tokens into readable marks.
+        const forkRoute = diarize || translate || visualInput || /nemotron.*transcribe/i.test(model || '');
+        if (forkRoute) {
             form.append('max_tokens', '32768');
             form.append('diarize', diarize ? 'true' : 'false');
             form.append('translate', translate ? 'true' : 'false');
+            form.append('nonverbal', nonverbal ? 'true' : 'false');
             form.append('target_language', targetLanguage);
             if (translate) {
                 form.append('translation_model', translationModel);
                 form.append('translation_context', translationContext);
             }
+        }
+        if (diarize || translate || visualInput) {
             const statusText = (diarize && translate)
                 ? ('Діаризація та переклад (' + targetLanguage + '): завантажую та аналізую весь запис…')
                 : (translate
@@ -6762,7 +6787,7 @@
         let finalVisual = null;
         let finalSegments = null;
         try {
-            const response = await fetch((diarize || translate || visualInput) ? '/v1/audio/transcriptions/diarize' : '/v1/audio/transcriptions', {
+            const response = await fetch(forkRoute ? '/v1/audio/transcriptions/diarize' : '/v1/audio/transcriptions', {
                 method: 'POST',
                 // No Content-Type header: the browser must set the multipart boundary
                 headers: { 'Authorization': `Bearer ${this.getApiKey()}` },
@@ -6921,6 +6946,7 @@
 
         const diarize = !!this.diarizeUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
         const translate = !!this.translateUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
+        const nonverbal = !!this.nonverbalUpload && /nemotron.*transcribe/i.test(this.currentModel || '');
         const targetLanguage = this.targetLanguage || 'Ukrainian';
         const language = this.recognitionLanguage || null;
         const translationModel = this.translationModel || '';
@@ -6986,6 +7012,7 @@
             ws,
             diarize,
             translate,
+            nonverbal,
             targetLanguage,
             language,
             translationModel,
@@ -7045,6 +7072,7 @@
                 api_key: this.getApiKey(),
                 diarize: session.diarize,
                 translate: session.translate,
+                nonverbal: !!session.nonverbal,
                 target_language: session.targetLanguage,
                 language: session.language,
                 translation_model: session.translationModel,

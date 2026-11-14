@@ -22,6 +22,8 @@ import re
 
 import numpy as np
 
+from .nonverbal import strip as strip_nonverbal
+
 SPEAKER = re.compile(r'<spk:([0-7])>')
 WORD = re.compile(r"[\w'’-]+")
 LEFT_CONTEXT_SECONDS = 4.0
@@ -32,7 +34,7 @@ VOTE_RADIUS_FRAMES = 2  # ±160 ms around a word's estimated encoder frame
 def _tagged_words(text):
     """[(word, local_tag)] in order; tag is None before the first speaker tag."""
     out, tag = [], None
-    for part in re.split(r'(<spk:[0-7]>)', text):
+    for part in re.split(r'(<spk:[0-7]>)', strip_nonverbal(text)):
         match = SPEAKER.fullmatch(part)
         if match:
             tag = int(match[1])

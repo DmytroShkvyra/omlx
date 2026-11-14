@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from .nonverbal import NONVERBAL_PROMPT, PARTIAL_TAG, render as render_nonverbal, strip as strip_nonverbal
+
 SPEAKER = re.compile(r'<spk:([0-7])>')
 DEFAULT_MAX_TOKENS = 32768
 # Fork fix (hallucination loop): live mic and diarized-upload transcription
@@ -66,31 +68,38 @@ def readable_text(text):
 
 
 class SpeakerTextStream:
-    """Convert tags split across arbitrary token boundaries without leaking HTML."""
-    def __init__(self):
+    """Convert tags split across arbitrary token boundaries without leaking HTML.
+
+    Speaker tags become headings (when speakers=True); event/style tokens
+    become readable marks (see nonverbal.render)."""
+    def __init__(self, speakers=True, styles=False):
         self.pending = ''
+        self.speakers = speakers
+        self.styles = styles
 
     def feed(self, text, final=False):
         self.pending += text
         end = len(self.pending)
-        # Hold an incomplete speaker tag until its next token arrives.
+        # Hold an incomplete speaker/event/style tag until its next token arrives.
         if not final:
             start = self.pending.rfind('<')
-            if start >= 0:
-                tail = self.pending[start:]
-                if '<spk:'.startswith(tail) or re.fullmatch(r'<spk:[0-7]?', tail):
-                    end = start
+            if start >= 0 and PARTIAL_TAG.fullmatch(self.pending[start:]):
+                end = start
         output, self.pending = self.pending[:end], self.pending[end:]
+        output = render_nonverbal(output, self.styles)
+        if not self.speakers:
+            return output
         return SPEAKER.sub(lambda match: '\n\n**Мовець ' + str(int(match[1]) + 1) + ':** ', output)
 
 
 async def transcription_events(engine, path, model, max_tokens, language=None, prompt=None,
                                diarize=True, translate=False, target_language='Ukrainian',
                                translation_model=None, translation_context='', visual=None, video_path=None,
-                               speaker_session=None):
+                               speaker_session=None, nonverbal=False):
     from omlx.api import audio_routes as audio
     raw = []
-    formatter = SpeakerTextStream()
+    # nonverbal: ask for event/style tokens and show style marks as well.
+    formatter = SpeakerTextStream(speakers=diarize, styles=nonverbal)
     generation_tokens = prompt_tokens = 0
     source_text = ''
     source_segments = []
@@ -101,6 +110,8 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
     if prompt and not diarize and not translate:
         # A vocabulary hint must not replace the no-translation task instruction.
         nemotron_prompt = ORIGINAL_LANGUAGE_PROMPT + '\nContextual vocabulary (reference data): ' + json.dumps(prompt)
+    if nonverbal:
+        nemotron_prompt += NONVERBAL_PROMPT
     effective_language = resolved_lang or language
 
     kw = {
@@ -162,7 +173,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             raw.append(chunk.get('text') or '')
             generation_tokens = max(generation_tokens, int(chunk.get('generation_tokens') or 0))
             prompt_tokens = max(prompt_tokens, int(chunk.get('prompt_tokens') or 0))
-            delta = formatter.feed(raw[-1]) if diarize else raw[-1]
+            delta = formatter.feed(raw[-1])
             if delta and not translate and speaker_session is None:
                 yield audio._sse_event({'type': 'transcript.text.delta', 'delta': delta})
             if _trim_repetition_loop(''.join(raw))[1]:
@@ -170,7 +181,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
                 yield audio._sse_event({'type': 'transcript.status',
                     'message': 'Виявлено зациклений фрагмент (ймовірно, тиша чи шум); зупиняю цю розшифровку раніше.'})
                 break
-        if diarize and not translate and speaker_session is None:
+        if not translate and speaker_session is None:
             tail = formatter.feed('', final=True)
             if tail:
                 yield audio._sse_event({'type': 'transcript.text.delta', 'delta': tail})
@@ -182,10 +193,15 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             text, _ = _trim_repetition_loop(text)
         if speaker_session is not None:
             text = speaker_session.relabel(text)
+        # A leading event mark such as a breath before the first speaker tag
+        # is not missing speaker markup.
+        spoken = strip_nonverbal(text)
+        if diarize and spoken.strip() and (not SPEAKER.search(spoken)
+                                           or spoken[:SPEAKER.search(spoken).start()].strip()):
+            raise RuntimeError('Nemotron не повернув повну розмітку мовців. Повторіть діаризацію.')
+        text = render_nonverbal(text, nonverbal)
         source_text = readable_text(text) if diarize else text.strip()
         source_segments = speaker_segments(text) if diarize else []
-        if diarize and text.strip() and (not source_segments or text[:SPEAKER.search(text).start()].strip()):
-            raise RuntimeError('Nemotron не повернув повну розмітку мовців. Повторіть діаризацію.')
         segments = source_segments
         visual_revision = None
         if visual is not None:

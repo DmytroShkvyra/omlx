@@ -114,7 +114,8 @@ class PCMRecording:
 
 async def run_microphone_session(websocket, engine, model, directory, max_bytes, language=None,
                                  diarize=True, translate=False, target_language="Ukrainian",
-                                 translation_model=None, translation_context='', visual=None):
+                                 translation_model=None, translation_context='', visual=None,
+                                 nonverbal=False):
     if translate:
         from .translation import translation_options
         translation_model, translation_context = translation_options(translation_model, translation_context)
@@ -226,7 +227,8 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                                       diarize=diarize, translate=translate, target_language=target_language,
                                       translation_model=translation_model, translation_context=translation_context,
                                       **({'visual': visual} if visual is not None else {}),
-                                      **({'speaker_session': session} if session is not None else {}))
+                                      **({'speaker_session': session} if session is not None else {}),
+                                      **({'nonverbal': True} if nonverbal else {}))
         text = ''
         sent_at = 0
         result = None
@@ -369,6 +371,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
         processor = asyncio.create_task(process())
         receiver = asyncio.create_task(receive())
         await websocket.send_json({'type': 'ready', 'diarization': diarize, 'translation': translate,
+            'nonverbal': nonverbal,
             'target_language': target_language if translate else None,
             'sample_rate': SAMPLE_RATE,
             'preview_seconds': TRANSLATION_SECONDS if translate else PREVIEW_SECONDS,

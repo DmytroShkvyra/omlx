@@ -198,6 +198,19 @@ function fixture({hangingModule=false,diarize=false,translate=false,visual=false
  assert.equal(f.app.chats.chat.messages.at(-1).content,'Остаточний переклад');
  console.log('PASS: translation-only mic session connects to advanced endpoint, sends target_language Ukrainian and receives translation');
 
+ // Non-speech/style marks requested for the whole session
+ f=fixture({diarize:true});
+ f.app.nonverbalUpload=true;
+ await f.start();await f.event({type:'ready'});f.audio();
+ f.app.nonverbalUpload=false;
+ const nonverbalStart=JSON.parse(f.ws.sent[0]);
+ assert.equal(nonverbalStart.nonverbal,true);assert.equal(nonverbalStart.diarize,true);
+ await f.app.stopMicTranscription();
+ await f.event({type:'transcript.done',text:'Так [сміх]'});f.assertStopped();
+ f=fixture({diarize:true});await f.start();
+ assert.equal(JSON.parse(f.ws.sent[0]).nonverbal,false);
+ console.log('PASS: mic start sends the nonverbal choice locked at start');
+
  f=fixture({diarize:true,translate:true,visual:true});await f.start();await f.event({type:'ready'});f.audio();
  const visualStart=JSON.parse(f.ws.sent[0]);
  assert.equal(visualStart.visual_enabled,true);assert.equal(visualStart.vision_model,'chosen-vlm');

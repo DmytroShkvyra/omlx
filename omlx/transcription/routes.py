@@ -45,6 +45,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                   prompt: str = Form(None),
                   diarize: str = Form("true"),
                   translate: str = Form("false"),
+                  nonverbal: str = Form("false"),
                   target_language: str = Form("Ukrainian"),
                   translation_model: str = Form('', max_length=512),
                   translation_context: str = Form('', max_length=6000),
@@ -71,6 +72,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
     path = None
     is_diarize = str(diarize).lower() in ("true", "1", "yes")
     is_translate = str(translate).lower() in ("true", "1", "yes")
+    is_nonverbal = str(nonverbal).lower() in ("true", "1", "yes")
     target_lang = (target_language or "Ukrainian").strip()
     visual = None
     try:
@@ -107,7 +109,8 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
             events = transcription_events(engine, path, resolved, max_tokens, language, prompt,
                                           diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                           translation_model=translation_model, translation_context=translation_context,
-                                          visual=visual, video_path=path if visual is not None and is_video else None)
+                                          visual=visual, video_path=path if visual is not None and is_video else None,
+                                          nonverbal=is_nonverbal)
             first = await events.__anext__()
             response = StreamingResponse(audio._stream_with_prefetched_chunk(first, events),
                 media_type='text/event-stream',
@@ -120,7 +123,8 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
         async for event in transcription_events(engine, path, resolved, max_tokens, language, prompt,
                                                diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                                translation_model=translation_model, translation_context=translation_context,
-                                               visual=visual, video_path=path if visual is not None and is_video else None):
+                                               visual=visual, video_path=path if visual is not None and is_video else None,
+                                               nonverbal=is_nonverbal):
             payload = json.loads(event.removeprefix('data: '))
             if payload['type'] == 'error':
                 raise HTTPException(500, detail=payload['error']['message'])

@@ -22,6 +22,13 @@ This fork of [jundot/omlx](https://github.com/jundot/omlx) starts from tag
 - When translation is unchecked, neither the text translator nor a Nemotron
   translation task runs. Both ordinary ASR and speaker-attributed ASR explicitly
   preserve the original spoken language, including Ukrainian and language switches.
+- Nemotron non-speech tokens are shown as short Ukrainian marks such as
+  [сміх], [кашель], [вдих] instead of raw <ev:*> tags; speaking-style tags are
+  dropped. The remembered option "Звуки та манера мовлення" asks the model for
+  these tokens on every request and also shows style marks such as [спокійно].
+  Events then appear reliably; this checkpoint emits style spans only rarely,
+  especially together with speaker attribution. Nemotron uploads always use
+  the fork endpoint so the marks are rendered there too.
 - Optional video/window context, visible speaker names, deduplicated name
   suggestions and manual label corrections.
 - File-time frame sampling: uniform pairs, codec keyframes, or meaningful
