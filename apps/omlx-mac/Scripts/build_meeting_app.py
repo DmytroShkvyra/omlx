@@ -83,7 +83,9 @@ def main():
             wrapper = contents/'MacOS'/name
             if wrapper.exists():
                 text = wrapper.read_text()
-                text = text.replace('set -eu\n', '''set -eu
+                # Idempotent: a previous meeting build used as donor already has these.
+                if 'OMLX_BASE_PATH' not in text:
+                    text = text.replace('set -eu\n', '''set -eu
 export OMLX_BASE_PATH="${OMLX_BASE_PATH:-$HOME/.omlx-meeting}"
 export OMLX_PORT="${OMLX_PORT:-18081}"
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
