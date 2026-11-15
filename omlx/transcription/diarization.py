@@ -111,7 +111,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
                                diarize=True, translate=False, target_language='Ukrainian',
                                translation_model=None, translation_context='', visual=None, video_path=None,
                                speaker_session=None, sounds=False, styles=False, raw_tags=False,
-                               nonverbal=False, mark_donor=None):
+                               nonverbal=False, mark_donor=None, store_audio=False):
     from omlx.api import audio_routes as audio
     raw = []
     # sounds/styles ask the model for event/style tokens (styles are also
@@ -295,8 +295,19 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             from .speech_timing import interval_text, timing_metadata
             final_text = interval_text(segments, visual.labels)
             segments = [{**s, 'speaker_label': visual.labels.get(s.get('speaker'))} for s in segments]
+        audio_id = None
+        if store_audio:
+            # Kept for later voice synthesis (cloned voices are cut from it).
+            try:
+                from .recordings import store
+                import asyncio as _asyncio
+                audio_id = await _asyncio.to_thread(store, path)
+            except Exception as exc:
+                yield audio._sse_event({'type': 'transcript.status',
+                                        'message': 'Запис не збережено для озвучення: ' + str(exc)[:160]})
         yield audio._sse_event({
             'type': 'transcript.text.done',
+            **({'audio_id': audio_id} if audio_id else {}),
             'text': final_text,
             'raw_text': text,
             # TTS metadata: original-language model output with every speaker and

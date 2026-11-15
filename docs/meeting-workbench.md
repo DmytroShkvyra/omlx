@@ -40,6 +40,16 @@ This fork of [jundot/omlx](https://github.com/jundot/omlx) starts from tag
   per-turn annotations (clean text, mark kind/name/label and word/char
   positions, style spans); translations add approximate
   translation_annotations. The message menu offers "Розмітка для TTS (JSON)".
+- "Озвучити" speaks a finished transcription again with Higgs Audio v3
+  (bosonai/higgs-tts-3-4b in a model directory; research/non-commercial
+  licence). The audio of each transcription is kept as 16 kHz WAV under
+  <base-path>/transcription/recordings (newest 50, 14 days). Nemotron's
+  Sortformer finds each speaker's longest solo stretch (3-10 s) as the voice
+  reference, Nemotron transcribes it, and every turn is synthesised with that
+  voice; event/style marks become Higgs control tags (sfx, pauses,
+  sentence-level emotion). With translation the translated text is spoken.
+  The bundled Higgs codec loader needs PyTorch for bf16 shards; the TTS engine
+  serves those reads from MLX instead.
 - Live microphone previews (without video context) are scheduled at pauses
   whose length adapts to the speaker (a high percentile of recent pauses,
   0.35-1.2 s) and whose loudness threshold follows the room's noise floor;

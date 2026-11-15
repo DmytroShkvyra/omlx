@@ -8,7 +8,7 @@ global.localStorage={getItem:key=>storage.get(key),setItem:(key,value)=>storage.
 global.window={t:x=>x};
 const make=(model='Nemotron-3.5-Transcribe-30B-A4B-MLX')=>({...methods,currentModel:model,
     currentChatId:'test',diarizeUpload:false,translateUpload:false,
-    soundsUpload:false,stylesUpload:false,rawTagsUpload:false,targetLanguage:'Ukrainian',
+    soundsUpload:false,stylesUpload:false,rawTagsUpload:false,targetLanguage:'Ukrainian',speechAudio:{},speechBusy:{},speechError:{},
     translationModel:'',translationContext:'',recognitionLanguage:'uk',
     streams:{test:{}},chats:{test:{messages:[]}},micActive:()=>false,
     resolveGatewayModelId:x=>x,getChatSession(){return this.chats.test;},getStreamSession(){return this.streams.test;},
@@ -20,7 +20,8 @@ async function send(app){
     global.fetch=async(url,options)=>{
         request={url,form:options.body};
         return new Response('data: '+JSON.stringify({type:'transcript.text.done',text:'Так [сміх]',
-            model_text:'Так <ev:laughter>',annotations:[{text:'Так',marks:[{tag:'<ev:laughter>',word:1}],spans:[]}]})+'\n\n');
+            model_text:'Так <ev:laughter>',audio_id:'a'.repeat(32),
+            annotations:[{text:'Так',marks:[{tag:'<ev:laughter>',word:1}],spans:[]}]})+'\n\n');
     };
     const file=new File(['fixture'],'test.wav',{type:'audio/wav'});
     app.uploadAudio={file,filename:file.name,size:file.size};
@@ -46,6 +47,21 @@ const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
     const meta=restored.chats.test.messages.at(-1)._transcriptionMeta;
     assert.equal(meta.format,'omlx-nemotron-marks/1');assert.equal(meta.model_text,'Так <ev:laughter>');
     assert(page.includes('downloadTranscriptionMeta(msg)'));
+    assert.equal(meta.audio_id,'a'.repeat(32));assert.equal(meta.stt_model,'Nemotron-3.5-Transcribe-30B-A4B-MLX');
+    assert.equal(meta.language,'uk');
+    // Speaking posts the kept recording id and metadata, then exposes a playable URL.
+    const msg=restored.chats.test.messages.at(-1);let speech;
+    global.URL.createObjectURL=()=>'blob:speech';
+    global.fetch=async(url,options)=>{speech={url,body:JSON.parse(options.body)};
+        return new Response(new Blob(['RIFF']),{status:200,headers:{'Content-Type':'audio/wav'}});};
+    await restored.speakTranscription(msg);
+    assert.equal(speech.url,'/v1/audio/speech/transcription');
+    assert.equal(speech.body.audio_id,'a'.repeat(32));assert.equal(speech.body.use_translation,false);
+    assert.equal(restored.speechAudio[msg.id],'blob:speech');assert.equal(restored.speechBusy[msg.id],false);
+    global.fetch=async()=>new Response(JSON.stringify({detail:'Запис вже видалено'}),{status:410});
+    await restored.speakTranscription(msg);
+    assert.match(restored.speechError[msg.id],/Запис вже видалено/);
+    assert(page.includes('speakTranscription(msg)'));
     restored.soundsUpload=true;restored.stylesUpload=false;restored.rawTagsUpload=false;
     request=await send(restored);assert.deepEqual(flags(request.form),['true','false','false']);
     // Other models keep the standard OpenAI endpoint and never send the flags.

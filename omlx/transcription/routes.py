@@ -116,7 +116,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                                           diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                           translation_model=translation_model, translation_context=translation_context,
                                           visual=visual, video_path=path if visual is not None and is_video else None,
-                                          **marks)
+                                          **marks, store_audio=True)
             first = await events.__anext__()
             response = StreamingResponse(audio._stream_with_prefetched_chunk(first, events),
                 media_type='text/event-stream',
@@ -130,7 +130,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                                                diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                                translation_model=translation_model, translation_context=translation_context,
                                                visual=visual, video_path=path if visual is not None and is_video else None,
-                                               **marks):
+                                               **marks, store_audio=True):
             payload = json.loads(event.removeprefix('data: '))
             if payload['type'] == 'error':
                 raise HTTPException(500, detail=payload['error']['message'])
@@ -149,3 +149,58 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
         await file.close()
         for image in visual_images or []:
             await image.close()
+
+
+@audio.router.post('/v1/audio/speech/transcription')
+async def speak_transcription(payload: dict = Body(...)):
+    """Fork modification: speak a transcription with Higgs Audio v3, cloning each speaker.
+
+    Body: {"model": STT model id, "audio_id": kept recording, "meta": {model_text,
+    annotations, translation_annotations, diarize}, "use_translation": bool,
+    "language": recognition language, "tts_model": optional TTS model id}."""
+    from fastapi.responses import Response
+    from omlx.engine.tts import TTSEngine
+    from . import recordings
+    from .voice_synthesis import synthesize
+    meta = payload.get('meta')
+    if not isinstance(meta, dict) or not isinstance(meta.get('annotations'), list):
+        raise HTTPException(400, detail='Немає розмітки транскрипції для озвучення.')
+    try:
+        recording = recordings.path(payload.get('audio_id'))
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(410, detail=str(exc)) from exc
+    pool = audio._get_engine_pool()
+    tts_id = payload.get('tts_model')
+    if not tts_id:
+        candidates = [m for m in pool.get_model_ids() if 'higgs' in m.lower()]
+        if not candidates:
+            raise HTTPException(404, detail='Модель Higgs Audio v3 не знайдена в каталогах моделей.')
+        tts_id = candidates[0]
+    try:
+        stt_engine = await pool.get_engine(audio._resolve_model(str(payload.get('model') or '')))
+        tts_engine = await pool.get_engine(audio._resolve_model(tts_id))
+    except ModelNotFoundError as exc:
+        raise HTTPException(404, detail=str(exc)) from exc
+    if not isinstance(stt_engine, STTEngine) or not is_nemotron_model(stt_engine._model):
+        raise HTTPException(400, detail='Для зразків голосу потрібна модель Nemotron Transcribe.')
+    if not isinstance(tts_engine, TTSEngine) or not hasattr(tts_engine._model, 'encode_reference_audio'):
+        raise HTTPException(400, detail='Обрана модель не підтримує клонування голосу Higgs Audio v3.')
+    # Pin both engines: the pool must not evict either between the steps.
+    pins = [(engine, engine._begin_activity('speaking', detail='Voice synthesis of a transcription'))
+            for engine in (stt_engine, tts_engine)]
+    stt_engine.begin_diarize_session()
+    try:
+        wav, info = await synthesize(stt_engine, tts_engine, recording, meta,
+                                     use_translation=bool(payload.get('use_translation')),
+                                     language=payload.get('language') or None)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    finally:
+        stt_engine.end_diarize_session()
+        for engine, activity in pins:
+            await engine._finish_activity(activity)
+    return Response(content=wav, media_type='audio/wav', headers={
+        'X-Speech-Turns': str(info['turns']), 'X-Speech-Seconds': str(info['seconds']),
+        'Cache-Control': 'no-store'})

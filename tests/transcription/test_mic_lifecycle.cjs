@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const page = require('node:fs').readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/templates/chat.html'),'utf8');
 const a=page.indexOf('    async startMicTranscription()'),b=page.indexOf('    formatRecordingTime(secs)',a);
 const m=page.indexOf('    markOptions()'),n=page.indexOf('    async loadTranslationModels()',m);
-const tm=page.indexOf('    transcriptionMeta(data)'),tn=page.indexOf('    renderSpeakerTurns(segments, labels)',tm);
+const tm=page.indexOf('    transcriptionMeta(data'),tn=page.indexOf('    renderSpeakerTurns(segments, labels)',tm);
 const methods=Function('return ({'+page.slice(a,b)+page.slice(m,n)+page.slice(tm,tn)+'})')();
 // Use the actual shipped Alpine runtime. Plain-object mocks missed this bug.
 const alpineSource = fs.readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/static/js/alpine.min.js'), 'utf8');

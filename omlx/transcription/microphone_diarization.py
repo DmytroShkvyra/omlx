@@ -38,6 +38,7 @@ import wave
 
 from .diarization import DEFAULT_MAX_TOKENS, transcription_events
 from .nonverbal import annotate, split_raw
+from .recordings import store as store_recording
 from .streaming_saa import StreamingSpeakerSession
 from .speech_boundary import SpeechBoundary
 
@@ -346,6 +347,17 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
             raise RuntimeError('Обробка завершилася без повного результату.')
         return result
 
+    async def keep_recording(size):
+        """Keep the session audio for later voice synthesis; None if that fails."""
+        wav = None
+        try:
+            wav = await asyncio.to_thread(recording.snapshot, size)
+            return await asyncio.to_thread(store_recording, wav, True)
+        except Exception:
+            if wav is not None:
+                Path(wav).unlink(missing_ok=True)
+            return None
+
     async def process():
         # Visual timing maps frames onto session time, so it keeps the
         # whole-recording pass. Everything else previews incrementally.
@@ -398,7 +410,9 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                 committed_size, pending_text, pending_model = size, '', ''
                 if recording.size != size:
                     continue  # more audio arrived before Stop was processed
+                audio_id = await keep_recording(size)
                 await websocket.send_json({'type': 'transcript.done', 'text': committed_text,
+                    **({'audio_id': audio_id} if audio_id else {}),
                     'model_text': committed_model, 'annotations': annotate(committed_model, False),
                     'segments': [], 'provisional': False,
                     'source_text': committed_text, 'source_segments': [],
@@ -482,7 +496,9 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                         last_visual_version = result.get('visual', {}).get('processed_version', -1)
                 if (stopping and recording.size == full_size and not (visual is not None and
                         (visual.pending or visual.version != last_visual_version))):
+                    audio_id = await keep_recording(full_size)
                     await websocket.send_json({'type': 'transcript.done', 'text': result['text'],
+                        **({'audio_id': audio_id} if audio_id else {}),
                         'segments': result.get('segments', []), 'provisional': False,
                         'source_text': result.get('source_text', ''),
                         'source_segments': result.get('source_segments', []),

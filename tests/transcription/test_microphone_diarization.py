@@ -12,6 +12,18 @@ import omlx.transcription.microphone_diarization as mic
 
 ARTIFACTS = Path(__file__).resolve().parents[2] / '.artifacts/transcription-tests'
 ARTIFACTS.mkdir(parents=True, exist_ok=True)
+_KEEP = None
+
+
+def setUpModule():
+    # Session tests must not write kept recordings into the real oMLX base path.
+    global _KEEP
+    _KEEP = patch.object(mic, 'store_recording', side_effect=OSError('not kept in tests'))
+    _KEEP.start()
+
+
+def tearDownModule():
+    _KEEP.stop()
 
 
 class PCMTests(unittest.TestCase):

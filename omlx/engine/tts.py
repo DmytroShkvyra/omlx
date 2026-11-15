@@ -9,6 +9,7 @@ when mlx-audio is not installed.
 """
 
 import asyncio
+import contextlib
 import gc
 import logging
 import re
@@ -153,6 +154,40 @@ def _resolve_ref_audio(model: Any, ref_audio: str) -> Any:
     return load_audio(ref_audio, sample_rate=model.sample_rate)
 
 
+class _MlxSafeOpen:
+    """safetensors.safe_open stand-in backed by mx.load (reads bf16 natively)."""
+
+    def __init__(self, path, framework=None, device=None):
+        import mlx.core as mx
+        self._tensors = mx.load(str(path))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def keys(self):
+        return list(self._tensors)
+
+    def get_tensor(self, key):
+        return self._tensors[key]
+
+
+@contextlib.contextmanager
+def _torch_free_safetensors():
+    """Fork fix: the bundled Higgs Audio v3 codec loader retries bf16 shards
+    with framework="pt", which needs PyTorch (absent from this runtime). Serve
+    those reads from MLX for the duration of a model load."""
+    import safetensors
+    original = safetensors.safe_open
+    safetensors.safe_open = _MlxSafeOpen
+    try:
+        yield
+    finally:
+        safetensors.safe_open = original
+
+
 class TTSEngine(BaseNonStreamingEngine):
     """
     Engine for speech synthesis (Text-to-Speech).
@@ -228,7 +263,8 @@ class TTSEngine(BaseNonStreamingEngine):
 
         def _load_sync():
             try:
-                return _load_model(model_name, strict=True)
+                with _torch_free_safetensors():
+                    return _load_model(model_name, strict=True)
             except ValueError as exc:
                 if "Expected shape" not in str(exc):
                     raise
@@ -243,7 +279,8 @@ class TTSEngine(BaseNonStreamingEngine):
                     model_name,
                     exc,
                 )
-                return _load_model(model_name, strict=False)
+                with _torch_free_safetensors():
+                    return _load_model(model_name, strict=False)
 
         loop = asyncio.get_running_loop()
         model = await loop.run_in_executor(get_mlx_executor(), _load_sync)

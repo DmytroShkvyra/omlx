@@ -1620,6 +1620,15 @@
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg._transcription ? formatTranscriptionHeadings(msg.content) : msg.content)"></div>
+                            <!-- Fork: transcription spoken again with cloned voices (Higgs Audio v3). -->
+                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || speechBusy[msg.id] || speechError[msg.id])">
+                                <div class="mt-2 flex flex-col gap-1">
+                                    <div x-show="speechBusy[msg.id]" class="text-xs" style="color:var(--text-tertiary)">
+                                        Озвучую клонованими голосами мовців… Це займає приблизно стільки ж часу, скільки триває мовлення.</div>
+                                    <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
+                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" class="w-full"></audio>
+                                </div>
+                            </template>
                         </div>
 
                         <!-- Built-in web tool activity card (search sources / fetched page).
@@ -1725,6 +1734,12 @@
                                             ? window.t('chat.hide_info_tooltip')
                                             : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)">
                                         <i data-lucide="activity" class="w-4 h-4"></i>
+                                    </button>
+                                    <button x-show="msg._transcriptionMeta?.audio_id" @click="speakTranscription(msg)"
+                                        :disabled="speechBusy[msg.id]"
+                                        class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
+                                        title="Озвучити клонованими голосами мовців, зі звуками й емоціями (Higgs Audio v3)">
+                                        <i data-lucide="volume-2" class="w-4 h-4"></i>
                                     </button>
                                     <button @click="copyMarkdown(msg)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
@@ -3114,6 +3129,8 @@
             translateUpload: false,
             // Fork: Nemotron non-speech/style marks, each option remembered.
             soundsUpload: false,     // ask for [сміх]/[кашель]… on every request
+            // Fork: spoken transcriptions, per message id (not persisted: blob URLs).
+            speechAudio: {}, speechBusy: {}, speechError: {},
             stylesUpload: false,     // ask for and show speaking-style marks
             rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
             targetLanguage: 'Ukrainian',
@@ -6652,17 +6669,48 @@
             (_match, label) => '**' + this.displaySpeakerLabel(label) + ':**');
     },
 
-    transcriptionMeta(data) {
+    transcriptionMeta(data, sttModel = null, language = null) {
         // Fork: speaker, event and style metadata kept for TTS (see nonverbal.annotate).
         if (!data || typeof data.model_text !== 'string' || !Array.isArray(data.annotations)) return null;
         return {
             format: 'omlx-nemotron-marks/1',
+            audio_id: typeof data.audio_id === 'string' ? data.audio_id : null,
+            stt_model: sttModel,
+            language: language || null,
             model_text: data.model_text,
             annotations: data.annotations,
             translation_annotations: Array.isArray(data.translation_annotations) ? data.translation_annotations : null,
             target_language: data.target_language || null,
             diarize: !!data.diarize,
         };
+    },
+
+    async speakTranscription(msg) {
+        const meta = msg?._transcriptionMeta;
+        if (!meta?.audio_id || this.speechBusy[msg.id]) return;
+        this.speechBusy = { ...this.speechBusy, [msg.id]: true };
+        this.speechError = { ...this.speechError, [msg.id]: '' };
+        try {
+            const response = await fetch('/v1/audio/speech/transcription', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.getApiKey() },
+                // The displayed text is spoken: the translation when there is one.
+                body: JSON.stringify({ model: meta.stt_model, audio_id: meta.audio_id, meta,
+                    use_translation: Array.isArray(meta.translation_annotations), language: meta.language }),
+            });
+            if (!response.ok) {
+                let detail = '';
+                try { detail = (await response.json()).detail; } catch (e) { }
+                throw new Error((typeof detail === 'string' && detail) || ('HTTP ' + response.status));
+            }
+            const blob = await response.blob();
+            if (this.speechAudio[msg.id]) URL.revokeObjectURL(this.speechAudio[msg.id]);
+            this.speechAudio = { ...this.speechAudio, [msg.id]: URL.createObjectURL(blob) };
+        } catch (e) {
+            this.speechError = { ...this.speechError, [msg.id]: 'Не вдалося озвучити: ' + (e.message || e) };
+        } finally {
+            this.speechBusy = { ...this.speechBusy, [msg.id]: false };
+        }
     },
 
     downloadTranscriptionMeta(msg) {
@@ -6911,7 +6959,7 @@
                     } else if (data.type === 'transcript.text.done') {
                         finalText = data.text ?? stream.streamingContent;
                         finalSegments = data.segments || null;
-                        finalMeta = this.transcriptionMeta(data);
+                        finalMeta = this.transcriptionMeta(data, requestModel, language);
                     }
                 }
             }
@@ -7216,7 +7264,7 @@
                 }
                 if (data.visual) { session.visual = data.visual; this.acceptVisualResult?.(data.visual); }
                 session.transcriptionSegments = data.segments || null;
-                session.transcriptionMeta = this.transcriptionMeta(data);
+                session.transcriptionMeta = this.transcriptionMeta(data, session.requestModel, session.language);
                 session.committed = data.text ?? session.committed;
                 session.partial = '';
                 this._finalizeMicTranscription(session, stream, chatSession);
