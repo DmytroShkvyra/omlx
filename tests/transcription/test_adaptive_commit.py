@@ -118,7 +118,7 @@ class CheckpointTests(unittest.TestCase):
 
 
 class LiveCommitTests(unittest.IsolatedAsyncioTestCase):
-    async def _run(self, texts, seconds=3, diarize=False, max_pending=None, seen_chunks=None):
+    async def _run(self, texts, seconds=3, diarize=False, max_pending=None, seen_chunks=None, translate=False):
         socket, engine = Socket(), Engine()
         decoded, done = [], asyncio.Event()
         texts = iter(texts)
@@ -130,7 +130,10 @@ class LiveCommitTests(unittest.IsolatedAsyncioTestCase):
                 if speaker_session is not None:
                     seen_chunks.append(speaker_session.chunks)
                     speaker_session.chunks += 1  # what a real encode does
-                yield 'data: ' + json.dumps({'type': 'transcript.text.done', 'text': next(texts), 'segments': []})
+                item = next(texts)
+                text, source = item if isinstance(item, tuple) else (item, '')
+                yield 'data: ' + json.dumps({'type': 'transcript.text.done', 'text': text,
+                                             'source_text': source, 'segments': []})
             finally:
                 Path(path).unlink(missing_ok=True)
                 done.set()
@@ -143,7 +146,7 @@ class LiveCommitTests(unittest.IsolatedAsyncioTestCase):
                 item.start()
             try:
                 task = asyncio.create_task(mic.run_microphone_session(
-                    socket, engine, 'm', directory, 10_000_000, diarize=diarize))
+                    socket, engine, 'm', directory, 10_000_000, diarize=diarize, translate=translate))
                 for _ in range(seconds):
                     done.clear()
                     await socket.feed({'bytes': b'\x10\x00' * 16000})
@@ -164,6 +167,20 @@ class LiveCommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Перше речення.', partials)  # provisional text is visible at once
         self.assertIn('Перше речення. Друге без', partials)
         self.assertEqual(done['text'], 'Перше речення. Друге без кінця. Третє.')
+
+    async def test_translation_confirms_sentence_ends_on_the_original_text(self):
+        # Re-translations of a growing window differ; the original-language text is compared.
+        decoded, partials, done = await self._run([
+            ('Перше речення.', 'First sentence.'),
+            ('Перше речення, яке. Друге', 'First sentence. Second'),
+            ('Друге речення ціле.', 'Second sentence whole.'),
+            ('FINAL', 'x'),
+        ], translate=True)
+        self.assertEqual(decoded[:3], [16000, 32000, 32000], 'the window must stop growing once confirmed')
+        self.assertIn('Перше речення.', partials)
+        # Committed: the previous preview's translation of exactly the confirmed audio.
+        self.assertIn('Перше речення.\nДруге речення ціле.', partials)
+        self.assertEqual(done['text'], 'FINAL')
 
     async def test_long_unfinished_sentence_is_cut_at_the_previous_pause(self):
         decoded, _, done = await self._run(['а б', 'а б в г', 'в г д е', 'д е.'], max_pending=1.5)

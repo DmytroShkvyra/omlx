@@ -352,6 +352,10 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
         # Provisional window [committed_size, pending_end) and its text: the
         # sentence end is not confirmed yet, so it is decoded again next time.
         pending_text, pending_end = '', 0
+        # Original-language text of the pending window. Sentence ends are
+        # confirmed on it: re-translations of a growing window differ too much
+        # to align, so comparing translations never confirmed a boundary.
+        pending_source = ''
         speaker_checkpoint = None  # streaming speaker state for decodes starting at committed_size
         last_size = 0  # scheduling: audio covered by the latest preview
         full_size = -1  # audio covered by the latest whole-recording pass
@@ -405,17 +409,25 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                 chunk = await decode(committed_size, end, committed_text, end / BYTES_PER_SECOND,
                                      session=speaker_session, stream_partials=not pending_text)
                 text = chunk['text']
-                split = confirmed_split(pending_text, text) if pending_text else None
-                if split is None and pending_text and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND:
+                source = (chunk.get('source_text') or text) if translate else text
+                split = confirmed_split(pending_source, source) if pending_source else None
+                if split is None and pending_source and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND:
                     # Too long without a sentence end: cut at the previous pause anyway.
-                    split = confirmed_split(pending_text, text, require_end=False)
+                    split = confirmed_split(pending_source, source, require_end=False)
                 if not text.strip() or (split is None and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND):
                     # An empty re-decode must not drop the text shown so far.
                     committed_text = appended(committed_text, text if text.strip() else pending_text)
-                    committed_size, pending_text = end, ''
+                    committed_size, pending_text, pending_source = end, '', ''
                     speaker_checkpoint = None
                 elif split is not None:
-                    done_text, pending_text = split_turn(text, split)
+                    if translate:
+                        # The previous preview translated exactly [committed_size,
+                        # pending_end); the tail's translation arrives with the next preview.
+                        done_text, pending_text = pending_text, ''
+                        pending_source = split_turn(source, split)[1]
+                    else:
+                        done_text, pending_text = split_turn(text, split)
+                        pending_source = pending_text
                     committed_text = appended(committed_text, done_text)
                     committed_size, pending_end = pending_end, end
                     if speaker_session is not None:
@@ -426,7 +438,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                         speaker_session.set_tail_pcm16(await asyncio.to_thread(recording.read, left, committed_size))
                         speaker_checkpoint = speaker_session.checkpoint()
                 else:
-                    pending_text, pending_end = text, end
+                    pending_text, pending_source, pending_end = text, source, end
                 last_size = end
                 await websocket.send_json({'type': 'transcript.partial',
                     'text': appended(committed_text, pending_text) if pending_text else committed_text,
