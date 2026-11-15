@@ -13,8 +13,8 @@ import soundfile as sf
 
 import omlx.transcription.microphone_diarization as mic
 from omlx.transcription import recordings
-from omlx.transcription.voice_synthesis import (piece_score, reference_spans, split_pieces, synthesize,
-                                                synthesize_parts, tidy)
+from omlx.transcription.voice_synthesis import (frame_budget, piece_score, reference_spans, split_pieces,
+                                                synthesize, synthesize_parts, tidy)
 from tests.transcription.test_microphone_diarization import ARTIFACTS, Engine, Socket, interval_previews
 
 
@@ -215,6 +215,27 @@ class ConsistencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[0] for call in tts.calls], [long + '.', 'Гаразд.'])
         self.assertEqual(tts.calls[1][1], ['codes-1', 'codes-2'], 'the short reply follows the anchor')
         self.assertEqual(len(parts), 2, 'both pieces are still yielded, in order')
+
+
+    async def test_a_reply_the_anchor_starts_with_is_tried_without_it_first(self):
+        # With the anchor "Гаразд. Тобто …" Higgs read the whole anchor again for "Гаразд.".
+        tts = FakeTTS(seconds=3.0)
+        long = 'Гаразд, тобто класів має бути, насправді це один клас'
+        await self.speak(tts, f'{long}. Гаразд.')
+        self.assertEqual(tts.calls[1], ('Гаразд.', 'codes-1', 'зразок 1'))
+
+    async def test_when_the_anchor_keeps_failing_the_last_try_goes_without_it(self):
+        long = 'Перше довге речення має вісім слів чи навіть більше'
+        tts = FakeTTS(seconds=3.0, says=lambda text, seed: text if text.startswith('Перше') or seed == 209
+                      else 'Thank you')
+        await self.speak(tts, f'{long}. Ні, дякую.')
+        self.assertEqual([call[1] for call in tts.calls[1:]],
+                         [['codes-1', 'codes-2'], ['codes-1', 'codes-2'], 'codes-1'])
+
+    def test_frame_budget_bounds_short_replies(self):
+        self.assertLess(frame_budget('Гаразд.'), 25 * 5)
+        self.assertGreater(frame_budget(' '.join(['слово'] * 60)), 25 * 50)
+        self.assertEqual(frame_budget('слово ' * 1000), 4096)
 
 
 class MicKeepsRecordingTests(unittest.IsolatedAsyncioTestCase):

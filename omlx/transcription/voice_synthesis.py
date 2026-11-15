@@ -45,6 +45,15 @@ ANCHOR_MIN_SECONDS = 2.5
 ANCHOR_MIN_WORDS = 8        # short replies ("Гаразд.") are where the language slips most
 MAX_ATTEMPTS = 3
 GOOD_MATCH = 0.6            # word similarity at which a piece is accepted at once
+CODEC_FPS = 25              # Higgs v3 audio frames per second
+
+
+def frame_budget(piece):
+    """Generation cap for a piece: generous for real speech (about 1 s per word plus
+    2.5 s), but a reply like "Гаразд." can no longer run on for 20 seconds by
+    reading the reference text out again."""
+    words = len(re.findall(r'\w+', _TAG.sub(' ', piece)))
+    return min(4096, int(CODEC_FPS * (2.5 + 0.9 * words)) + 16)
 MAX_PIECE_CHARS = 350
 SAMPLE_RATE = 16000
 logger = logging.getLogger('omlx.transcription.speech')
@@ -232,10 +241,10 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
         def render(text, refs, seed):
             if len(refs) == 1:
                 stream = tts_model.generate(text=text, ref_audio_codes=refs[0][0], ref_text=refs[0][1],
-                                            temperature=0.8, max_new_tokens=4096, seed=seed)
+                                            temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
             else:
                 stream = tts_model.generate(text=text, references=[{'codes': c, 'text': t} for c, t in refs],
-                                            temperature=0.8, max_new_tokens=4096, seed=seed)
+                                            temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
             chunks = [np.asarray(result.audio, dtype=np.float32) for result in stream]
             return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
@@ -252,9 +261,19 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
             # Up to MAX_ATTEMPTS seeds; each result is heard back by Nemotron and the
             # best kept, so a piece that slid into another language is redone.
             nonlocal retried
-            refs = [references[slot]] + ([anchors[slot]] if slot in anchors else [])
+            plain = [references[slot]]
+            plans = [plain] * MAX_ATTEMPTS
+            if slot in anchors:
+                anchored = plain + [anchors[slot]]
+                # The last try goes without the anchor: with it, a short reply that
+                # the anchor text starts with ("Гаразд." vs "Гаразд. Тобто…") can be
+                # read as the whole anchor sentence again.
+                plans = [anchored] * (MAX_ATTEMPTS - 1) + [plain]
+                wanted, anchor_words = spoken_words(piece), spoken_words(anchors[slot][1])
+                if wanted and anchor_words[:len(wanted)] == wanted:
+                    plans = [plain] * (MAX_ATTEMPTS - 1) + [anchored]
             best, best_score = None, -1.0
-            for attempt in range(MAX_ATTEMPTS):
+            for attempt, refs in enumerate(plans):
                 audio = tidy(await loop.run_in_executor(executor, render, piece, refs, 7 + 101 * attempt),
                              sample_rate)
                 if not spoken_words(piece):
