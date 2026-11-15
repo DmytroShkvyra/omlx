@@ -157,7 +157,8 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
 
     Body: {"model": STT model id, "audio_id": kept recording, "meta": {model_text,
     annotations, translation_annotations, diarize}, "use_translation": bool,
-    "language": recognition language, "tts_model": optional TTS model id}."""
+    "language": recognition language, "tts_model": optional TTS model id,
+    "fillers": "pause" (default) | "drop" | "keep" for hesitation sounds like "е-е"}."""
     from fastapi.responses import Response
     from omlx.engine.tts import TTSEngine
     from . import recordings
@@ -192,9 +193,10 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
     import time as _time
     log = logging.getLogger('omlx.transcription.speech')
     started = _time.monotonic()
-    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s',
+    fillers = payload.get('fillers') if payload.get('fillers') in ('pause', 'drop', 'keep') else 'pause'
+    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s, fillers=%s',
              payload.get('audio_id'), tts_id, len(meta.get('annotations') or []),
-             bool(payload.get('use_translation')), bool(payload.get('stream')))
+             bool(payload.get('use_translation')), bool(payload.get('stream')), fillers)
 
     async def pinned(events):
         pins = [(engine, engine._begin_activity('speaking', detail='Voice synthesis of a transcription'))
@@ -212,7 +214,8 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
             for engine, activity in pins:
                 await engine._finish_activity(activity)
 
-    options = dict(use_translation=bool(payload.get('use_translation')), language=payload.get('language') or None)
+    options = dict(use_translation=bool(payload.get('use_translation')), language=payload.get('language') or None,
+                   fillers=fillers)
     if payload.get('stream'):
         import base64
         import numpy as np

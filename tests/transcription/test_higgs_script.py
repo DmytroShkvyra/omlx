@@ -30,5 +30,38 @@ class HiggsTests(unittest.TestCase):
                                   {'speaker': 1, 'text': 'Ні.'}])
 
 
+class FillerTests(unittest.TestCase):
+    def speak(self, text, fillers='pause'):
+        return higgs_turn(annotate(text, False)[0], fillers)
+
+    def test_mid_sentence_hesitation_becomes_a_pause(self):
+        self.assertEqual(self.speak('Так, е, ну добре.'), 'Так, <|prosody:pause|> ну добре.')
+        self.assertEqual(self.speak('Я е-е думаю, що так.'), 'Я <|prosody:pause|> думаю, що так.')
+        self.assertEqual(self.speak('А ми, е, ммм, прийшли.'), 'А ми, <|prosody:pause|> прийшли.')
+        self.assertEqual(self.speak('Добре, uh, ok.'), 'Добре, <|prosody:pause|> ok.')
+
+    def test_hesitation_at_a_sentence_edge_is_removed_without_a_stray_comma(self):
+        self.assertEqual(self.speak('Е, ну, пост.'), 'Ну, пост.')
+        self.assertEqual(self.speak('Так, е.'), 'Так.')
+        self.assertEqual(self.speak('Так, е...'), 'Так.')
+        self.assertEqual(self.speak('Так. Хм. Добре.'), 'Так. Добре.')
+        self.assertEqual(self.speak('Е'), '')
+
+    def test_real_words_and_units_stay(self):
+        for text in ('А ми прийшли.', 'Відстань 5 м, а потім.', 'Ну да, мама, ем-ес.'):
+            self.assertEqual(self.speak(text), text)
+
+    def test_marks_keep_their_place_and_pauses_do_not_double(self):
+        self.assertEqual(self.speak('Ну ем <ev:laughter>, гаразд.'), 'Ну <|sfx:laughter|>Ха-ха, гаразд.')
+        self.assertEqual(self.speak('Ну, е <ev:pause_timing> добре.'), 'Ну, <|prosody:pause|> добре.')
+        self.assertEqual(self.speak('<sty:stt:positive_affect> Е, чудово! <sty:end:positive_affect> А тепер ні.'),
+                         '<|emotion:enthusiasm|>Чудово! А тепер ні.')
+
+    def test_keep_and_drop(self):
+        self.assertEqual(self.speak('Так, е, ну добре.', 'keep'), 'Так, е, ну добре.')
+        self.assertEqual(self.speak('Так, е, ну добре.', 'drop'), 'Так, ну добре.')
+        self.assertEqual(higgs_script(annotate('Так, е, ну.', False), 'keep')[0]['text'], 'Так, е, ну.')
+
+
 if __name__ == '__main__':
     unittest.main()

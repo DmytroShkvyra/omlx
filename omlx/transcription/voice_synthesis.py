@@ -106,12 +106,14 @@ def to_wav_bytes(audio, sample_rate):
     return buffer.getvalue()
 
 
-async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None):
+async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
+                           fillers='pause'):
     """Yield ('progress', message) and ('audio', float32 array, sample_rate) events.
 
     There is no length limit: the script is synthesised piece by piece and
     every piece is yielded as soon as it is ready, so long transcriptions
-    stream instead of being rejected."""
+    stream instead of being rejected. Hesitation sounds ("е-е", "ем") become
+    pauses unless fillers is 'keep' ('drop' removes them without a pause)."""
     import soundfile as sf
     from omlx.engine_core import get_mlx_executor
     from .diarization import ORIGINAL_LANGUAGE_PROMPT
@@ -121,7 +123,7 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
         turns = meta['translation_annotations']
     else:
         turns = annotations
-    script = [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn)} for turn in turns
+    script = [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn, fillers)} for turn in turns
               if (turn.get('text') or '').strip()]
     script = [item for item in script if item['text'].strip()]
     if not script:
@@ -180,10 +182,12 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
         yield ('audio', np.concatenate([audio, gap]) if last_of_turn else audio, sample_rate)
 
 
-async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None):
+async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
+                     fillers='pause'):
     """WAV bytes of the whole transcription (non-streaming callers)."""
     audio, sample_rate, turns = [], 24000, 0
-    async for event in synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation, language):
+    async for event in synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation, language,
+                                        fillers):
         if event[0] == 'audio':
             audio.append(event[1])
             sample_rate = event[2]

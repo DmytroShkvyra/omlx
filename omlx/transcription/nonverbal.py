@@ -315,24 +315,101 @@ HIGGS_STYLES = {
     'flat': '<|prosody:expressive_low|>',
 }
 _SENTENCE = re.compile(r'[^.!?…]+(?:[.!?…]+["»”’)\]]*|$)\s*')
+HIGGS_PAUSE = '<|prosody:pause|>'
+
+# Hesitation sounds Nemotron writes verbatim ("е-е", "ем", "мм", "uh"). Spoken by
+# a TTS model they sound like stumbling, so they are replaced with a pause.
+# Real words ("ну", "да", "а", "так") are never touched.
+FILLER = re.compile(r"(?<![\w'’-])(?:е+(?:-е+)*|е+м+|э+(?:-э+)*|э+м+|а+(?:-а+)+|а{2,}|м+|хм+|"
+                    r"u+h+|u+m+|u+h+m+|e+r+m+|h+m+|m{2,})(?![\w'’-])", re.IGNORECASE)
+_FILLER_TAIL = re.compile(r'(?:\s*(?:,|…|\.{2,}|—|–|-))*\s*')
+_FILLER_LEAD = re.compile(r'(?:\s*(?:,|—|–))*\s*$')
 
 
-def higgs_turn(turn):
-    """Higgs v3 input text for one annotated turn ({'text', 'marks', 'spans'})."""
+def drop_fillers(text):
+    """(text without hesitation sounds, old→new char map, new char positions for pauses).
+
+    "Так, е, ну" → "Так, ну" with a pause before "ну"; a filler that opens a
+    sentence is simply removed ("Е, ну, пост." → "Ну, пост."), and one that ends
+    it takes the comma before it along ("Так, е." → "Так.")."""
+    cuts = []  # (start, end, replacement, pause)
+    for match in FILLER.finditer(text):
+        start, end = match.start(), match.end()
+        if cuts and start < cuts[-1][1]:
+            continue
+        if match.group()[0] in 'мМ' and re.search(r'\d\s*$', text[:start]):
+            continue  # "5 м" is metres
+        end += _FILLER_TAIL.match(text, end).end() - end
+        before = text[:start].rstrip()
+        after = text[end:end + 1]
+        if after == '' or after in '.!?':
+            lead = _FILLER_LEAD.search(text, cuts[-1][1] if cuts else 0, start)
+            start = max(lead.start(), cuts[-1][1] if cuts else 0)
+            kept = text[:start].rstrip()
+            ending = '' if after or not kept or kept[-1] in '.!?…' else '.'
+            if after and (not kept or kept[-1] in '.!?…'):
+                end += 1  # a sentence of its own ("Так. Хм. Добре."): drop its full stop too
+            cuts.append((start, end, ending, False))
+        elif not before or before[-1] in '.!?…':
+            # The sentence start already pauses; keep it capitalised.
+            capital = text[end].upper() if match.group()[0].isupper() else text[end]
+            cuts.append((start, end + 1, capital, False))
+        else:
+            cuts.append((start, end, '', True))
+    if not cuts:
+        return text, list(range(len(text) + 1)), []
+    pieces, mapping, pauses, cursor = [], [], [], 0
+    length = 0
+    for start, end, replacement, pause in cuts:
+        pieces.append(text[cursor:start])
+        mapping.extend(range(length, length + start - cursor))
+        length += start - cursor
+        if pause:
+            pauses.append(length)
+        mapping.extend([length] * (end - start))
+        pieces.append(replacement)
+        length += len(replacement)
+        cursor = end
+    pieces.append(text[cursor:])
+    mapping.extend(range(length, length + len(text) - cursor + 1))
+    return ''.join(pieces), mapping, pauses
+
+
+def higgs_turn(turn, fillers='pause'):
+    """Higgs v3 input text for one annotated turn ({'text', 'marks', 'spans'}).
+
+    fillers: 'pause' replaces hesitation sounds with a pause, 'drop' removes
+    them, 'keep' leaves the text as recognised."""
     text, marks = turn['text'], turn.get('marks', [])
-    sentences = [(m.start(), m.end()) for m in _SENTENCE.finditer(text) if m.group().strip()]
-    if not sentences:
-        return ''
     word_starts = [m.start() for m in WORD.finditer(text)]
 
     def char_of(word):
         return word_starts[word] if word < len(word_starts) else len(text)
 
+    span_chars = [(span['style'], char_of(span['start_word']), char_of(span['end_word']))
+                  for span in turn.get('spans', [])]
+    pauses = []
+    if fillers in ('pause', 'drop'):
+        text, mapping, pauses = drop_fillers(text)
+        if fillers == 'drop':
+            pauses = []
+
+        def remap(char):
+            return mapping[min(max(char, 0), len(mapping) - 1)]
+        span_chars = [(style, remap(start), remap(end)) for style, start, end in span_chars]
+        marks = [{**mark, 'char': remap(mark['char'])} if 'char' in mark else mark for mark in marks]
+    sentences = [(m.start(), m.end()) for m in _SENTENCE.finditer(text) if m.group().strip()]
+    if not sentences:
+        return ''
+
     leading = [set() for _ in sentences]
     inline = []
-    for span in turn.get('spans', []):
-        tag = HIGGS_STYLES.get(span['style'])
-        start, end = char_of(span['start_word']), char_of(span['end_word'])
+    for position in pauses:
+        if 0 < position < len(text.rstrip()):
+            inline.append((position, HIGGS_PAUSE, ''))
+    sounded = set()
+    for style, start, end in span_chars:
+        tag = HIGGS_STYLES.get(style)
         for index, (s0, s1) in enumerate(sentences):
             if tag and s0 < max(end, start + 1) and s1 > start:
                 leading[index].add(tag)
@@ -350,14 +427,22 @@ def higgs_turn(turn):
             if not sound and (position == 0 or position >= len(text.rstrip())):
                 continue  # a pause at the very start or end of a turn does nothing
             inline.append((position, tag, sound))
+            if sound:
+                sounded.add(position)
+    # A laugh or a cough where a filler was is already a break: no extra pause.
+    inline = [item for item in inline if item[2] or item[0] not in sounded]
     pieces = []
     for index, (s0, s1) in enumerate(sentences):
         # Fixed order: emotion first, then style, then prosody.
         order = {'emotion': 0, 'style': 1, 'prosody': 2}
         tags = sorted(leading[index], key=lambda t: (order[t[2:].split(':')[0]], t))
         body, cursor = [], s0
-        for position, tag, sound in sorted(item for item in inline if s0 <= item[0] < s1 or
-                                           (index == len(sentences) - 1 and item[0] >= s1)):
+        previous = None
+        for position, tag, sound in sorted(set(item for item in inline if s0 <= item[0] < s1 or
+                                               (index == len(sentences) - 1 and item[0] >= s1))):
+            if not sound and previous == (position, tag):
+                continue  # two pauses in one place (a filler next to a pause mark)
+            previous = (position, tag)
             body.append(text[cursor:position])
             if sound:
                 body.append(f' {tag}{sound}, ' if position < len(text.rstrip()) else f' {tag}{sound}.')
@@ -369,7 +454,7 @@ def higgs_turn(turn):
     return ' '.join(pieces)
 
 
-def higgs_script(annotations):
+def higgs_script(annotations, fillers='pause'):
     """[{'speaker': id or None, 'text': Higgs v3 input}] per annotated turn."""
-    return [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn)} for turn in annotations
+    return [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn, fillers)} for turn in annotations
             if turn.get('text', '').strip()]

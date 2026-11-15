@@ -2090,6 +2090,11 @@
                                 <input type="checkbox" x-model="rawTagsUpload" @change="saveMarkPreferences()" :disabled="isCurrentChatStreaming()">
                                 <span>Сирі мітки</span>
                             </label>
+                            <label class="flex items-center gap-2 cursor-pointer"
+                                title="Під час озвучення (кнопка 🔊) замінювати вагання на кшталт «е-е», «ем», «мм» короткою паузою. Текст транскрипції не змінюється.">
+                                <input type="checkbox" x-model="fillerPauses" @change="saveMarkPreferences()">
+                                <span>«Е-е» → пауза в озвученні</span>
+                            </label>
                             <div class="flex items-center gap-1.5">
                                 <span style="color:var(--text-tertiary)">Мова мовлення:</span>
                                 <select x-model="recognitionLanguage" :disabled="isCurrentChatStreaming()"
@@ -3137,6 +3142,7 @@
             speechAudio: {}, speechBusy: {}, speechError: {}, speechProgress: {},
             stylesUpload: false,     // ask for and show speaking-style marks
             rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
+            fillerPauses: true,      // speak hesitations ("е-е") as pauses
             targetLanguage: 'Ukrainian',
             // Fork fix: live boundary chunks and file segments were each
             // auto-detecting language independently (language=None), so a
@@ -6462,6 +6468,7 @@
                 this.soundsUpload = saved.sounds === true;
                 this.stylesUpload = saved.styles === true;
                 this.rawTagsUpload = saved.raw === true;
+                this.fillerPauses = saved.fillerPauses !== false;
             } else if (localStorage.getItem('nemotron-nonverbal') === 'true') {
                 // The earlier single option meant sounds and styles together.
                 this.soundsUpload = this.stylesUpload = true;
@@ -6473,6 +6480,7 @@
         try {
             localStorage.setItem('nemotron-marks', JSON.stringify({
                 sounds: !!this.soundsUpload, styles: !!this.stylesUpload, raw: !!this.rawTagsUpload,
+                fillerPauses: !!this.fillerPauses,
             }));
         } catch (e) { /* The current choice still applies without persistent storage. */ }
     },
@@ -6717,7 +6725,8 @@
                 headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.getApiKey() },
                 // The displayed text is spoken: the translation when there is one.
                 body: JSON.stringify({ model: meta.stt_model, audio_id: meta.audio_id, meta, stream: true,
-                    use_translation: Array.isArray(meta.translation_annotations), language: meta.language }),
+                    use_translation: Array.isArray(meta.translation_annotations), language: meta.language,
+                    fillers: this.fillerPauses ? 'pause' : 'keep' }),
             });
             if (!response.ok) {
                 let detail = '';
