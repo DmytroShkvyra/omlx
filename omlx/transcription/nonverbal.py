@@ -281,3 +281,95 @@ def split_raw(raw, words):
     if speakers and rest and not rest.startswith('<spk:'):
         rest = f'<spk:{speakers[-1]}> ' + rest
     return head.rstrip(), rest
+
+
+
+# ---------------------------------------------------------------------------
+# Higgs Audio v3 TTS script (bosonai/higgs-tts-3-4b, see its PROMPTING.md)
+# ---------------------------------------------------------------------------
+# Sentence-level tags (emotion, style, speed/pitch/expressive prosody) go at
+# the start of a sentence; sfx and pause tags go inline, and every sfx tag is
+# followed, with no space, by a matching written sound. Marks without a Higgs
+# counterpart (mouth or gesture noise, effort) are dropped.
+
+HIGGS_INLINE = {
+    'laughter': ('<|sfx:laughter|>', 'Ха-ха'),
+    'throat_cough': ('<|sfx:cough|>', 'Кхе'),
+    'crying': ('<|sfx:crying|>', 'Ох'),
+    'music_vocal': ('<|sfx:humming|>', 'Мм'),
+    'breath': ('<|prosody:pause|>', ''),
+    'pause_timing': ('<|prosody:pause|>', ''),
+}
+HIGGS_SENTENCE_EVENTS = {'shout_exclaim': '<|style:shouting|>'}
+HIGGS_STYLES = {
+    'anger_contempt': '<|emotion:anger|>',
+    'authority_assertion': '<|emotion:determination|>',
+    'calm_reflective': '<|emotion:contemplation|>',
+    'fear_urgency': '<|emotion:fear|>',
+    'positive_affect': '<|emotion:enthusiasm|>',
+    'sadness_regret': '<|emotion:sadness|>',
+    'social_intent': '<|emotion:affection|>',
+    'uncertainty_surprise': '<|emotion:surprise|>',
+    'vocal_intensity_pitch': '<|prosody:expressive_high|>',
+    'vocal_texture_delivery': '<|prosody:expressive_high|>',
+    'flat': '<|prosody:expressive_low|>',
+}
+_SENTENCE = re.compile(r'[^.!?…]+(?:[.!?…]+["»”’)\]]*|$)\s*')
+
+
+def higgs_turn(turn):
+    """Higgs v3 input text for one annotated turn ({'text', 'marks', 'spans'})."""
+    text, marks = turn['text'], turn.get('marks', [])
+    sentences = [(m.start(), m.end()) for m in _SENTENCE.finditer(text) if m.group().strip()]
+    if not sentences:
+        return ''
+    word_starts = [m.start() for m in WORD.finditer(text)]
+
+    def char_of(word):
+        return word_starts[word] if word < len(word_starts) else len(text)
+
+    leading = [set() for _ in sentences]
+    inline = []
+    for span in turn.get('spans', []):
+        tag = HIGGS_STYLES.get(span['style'])
+        start, end = char_of(span['start_word']), char_of(span['end_word'])
+        for index, (s0, s1) in enumerate(sentences):
+            if tag and s0 < max(end, start + 1) and s1 > start:
+                leading[index].add(tag)
+    for mark in marks:
+        if mark['kind'] != 'event':
+            continue
+        position = min(mark['char'], len(text))
+        if mark['name'] in HIGGS_SENTENCE_EVENTS:
+            index = max(0, sum(1 for s0, _ in sentences if s0 <= position) - 1)
+            leading[index].add(HIGGS_SENTENCE_EVENTS[mark['name']])
+        elif mark['name'] in HIGGS_INLINE:
+            # After the punctuation that follows the word ("Так, <|sfx:laughter|>Ха-ха, звісно").
+            position += len(re.match(r'[^\w\s]*', text[position:])[0])
+            tag, sound = HIGGS_INLINE[mark['name']]
+            if not sound and (position == 0 or position >= len(text.rstrip())):
+                continue  # a pause at the very start or end of a turn does nothing
+            inline.append((position, tag, sound))
+    pieces = []
+    for index, (s0, s1) in enumerate(sentences):
+        # Fixed order: emotion first, then style, then prosody.
+        order = {'emotion': 0, 'style': 1, 'prosody': 2}
+        tags = sorted(leading[index], key=lambda t: (order[t[2:].split(':')[0]], t))
+        body, cursor = [], s0
+        for position, tag, sound in sorted(item for item in inline if s0 <= item[0] < s1 or
+                                           (index == len(sentences) - 1 and item[0] >= s1)):
+            body.append(text[cursor:position])
+            if sound:
+                body.append(f' {tag}{sound}, ' if position < len(text.rstrip()) else f' {tag}{sound}.')
+            else:
+                body.append(f' {tag} ')
+            cursor = position
+        body.append(text[cursor:s1])
+        pieces.append(''.join(tags) + re.sub(r'\s{2,}', ' ', ''.join(body)).strip())
+    return ' '.join(pieces)
+
+
+def higgs_script(annotations):
+    """[{'speaker': id or None, 'text': Higgs v3 input}] per annotated turn."""
+    return [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn)} for turn in annotations
+            if turn.get('text', '').strip()]
