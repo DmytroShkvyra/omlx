@@ -65,9 +65,13 @@ const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
     global.fetch=async()=>new Response(JSON.stringify({type:'error',detail:'збій моделі'})+'\n',{status:200});
     await restored.speakTranscription(msg);
     assert.match(restored.speechError[msg.id],/збій моделі/);
-    // The status/player block must live in the assistant message, next to the button.
+    // The status/player block sits under the header that holds the button, above the message text.
     const assistant=page.indexOf('<!-- Assistant Message -->');
-    assert(page.indexOf('<!-- Fork: transcription spoken again')>assistant);
+    const block=page.indexOf('<!-- Fork: spoken transcription');
+    assert(block>assistant && block<page.indexOf('message-body markdown-content',assistant));
+    // Stop aborts the request.
+    let aborted=false;restored._speechSessions={[msg.id]:{controller:{abort(){aborted=true;}},player:null}};
+    restored.stopSpeech(msg);assert(aborted);
     global.fetch=async()=>new Response(JSON.stringify({detail:'Запис вже видалено'}),{status:410});
     await restored.speakTranscription(msg);
     assert.match(restored.speechError[msg.id],/Запис вже видалено/);

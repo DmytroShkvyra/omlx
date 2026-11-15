@@ -188,6 +188,14 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
     if not isinstance(tts_engine, TTSEngine) or not hasattr(tts_engine._model, 'encode_reference_audio'):
         raise HTTPException(400, detail='Обрана модель не підтримує клонування голосу Higgs Audio v3.')
     # Pin both engines: the pool must not evict either between the steps.
+    import logging
+    import time as _time
+    log = logging.getLogger('omlx.transcription.speech')
+    started = _time.monotonic()
+    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s',
+             payload.get('audio_id'), tts_id, len(meta.get('annotations') or []),
+             bool(payload.get('use_translation')), bool(payload.get('stream')))
+
     async def pinned(events):
         pins = [(engine, engine._begin_activity('speaking', detail='Voice synthesis of a transcription'))
                 for engine in (stt_engine, tts_engine)]
@@ -195,7 +203,11 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
         try:
             async for event in events:
                 yield event
+        except Exception as exc:
+            log.warning('Speak transcription failed after %.1fs: %s', _time.monotonic() - started, exc)
+            raise
         finally:
+            log.info('Speak transcription finished after %.1fs', _time.monotonic() - started)
             stt_engine.end_diarize_session()
             for engine, activity in pins:
                 await engine._finish_activity(activity)

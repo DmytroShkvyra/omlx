@@ -1823,6 +1823,19 @@
                                 <p class="text-xs font-mono mt-1" style="color: var(--text-tertiary);"
                                     x-text="msg._perfTotal"></p>
                             </div>
+                            <!-- Fork: spoken transcription (Higgs Audio v3). Right under the header that holds
+                                 the button: a long transcript would push it out of sight at the bottom. -->
+                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || speechBusy[msg.id] || speechError[msg.id])">
+                                <div class="mb-2 flex flex-col gap-1 rounded-lg border border-line px-3 py-2">
+                                    <div x-show="speechBusy[msg.id]" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
+                                        <span class="inline-block w-2 h-2 rounded-full animate-pulse" style="background:var(--accent, #4f8cff)"></span>
+                                        <span x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></span>
+                                        <button @click="stopSpeech(msg)" class="ml-auto px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Зупинити</button>
+                                    </div>
+                                    <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
+                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" class="w-full"></audio>
+                                </div>
+                            </template>
                             <!-- Thinking bubble (collapsed by default) -->
                             <template x-if="hasVisibleThinking(msg._thinking)">
                                 <div class="thinking-container mt-2">
@@ -1847,15 +1860,6 @@
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg._transcription ? formatTranscriptionHeadings(msg.content) : msg.content)"></div>
-                            <!-- Fork: transcription spoken again with cloned voices (Higgs Audio v3). -->
-                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || speechBusy[msg.id] || speechError[msg.id])">
-                                <div class="mt-2 flex flex-col gap-1">
-                                    <div x-show="speechBusy[msg.id]" class="text-xs" style="color:var(--text-tertiary)"
-                                        x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></div>
-                                    <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
-                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" class="w-full"></audio>
-                                </div>
-                            </template>
                         </div>
                     </div>
                 </template>
@@ -6690,9 +6694,26 @@
         if (!meta?.audio_id || this.speechBusy[msg.id]) return;
         const set = (field, value) => { this[field] = { ...this[field], [msg.id]: value }; };
         set('speechBusy', true); set('speechError', ''); set('speechProgress', 'Готую зразки голосів мовців…');
+        // Created inside the click: Safari only allows audio started by a user gesture.
+        let player = null;
+        try { player = new (window.AudioContext || window.webkitAudioContext)(); player.resume?.(); } catch (e) { }
+        const controller = new AbortController();
+        this._speechSessions = { ...(this._speechSessions || {}), [msg.id]: { controller, player } };
+        let nextStart = 0;
+        const play = (int16, rate) => {
+            if (!player || player.state === 'closed') return;
+            const buffer = player.createBuffer(1, int16.length, rate);
+            const channel = buffer.getChannelData(0);
+            for (let i = 0; i < int16.length; i++) channel[i] = int16[i] / 32768;
+            const source = player.createBufferSource();
+            source.buffer = buffer; source.connect(player.destination);
+            nextStart = Math.max(nextStart, player.currentTime + 0.05);
+            source.start(nextStart);
+            nextStart += buffer.duration;
+        };
         try {
             const response = await fetch('/v1/audio/speech/transcription', {
-                method: 'POST',
+                method: 'POST', signal: controller.signal,
                 headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.getApiKey() },
                 // The displayed text is spoken: the translation when there is one.
                 body: JSON.stringify({ model: meta.stt_model, audio_id: meta.audio_id, meta, stream: true,
@@ -6704,6 +6725,7 @@
                 throw new Error((typeof detail === 'string' && detail) || ('HTTP ' + response.status));
             }
             // One JSON object per line: progress, audio parts (base64 PCM16), done or error.
+            // Parts play as soon as they arrive; the full recording is offered at the end.
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             const parts = [];
@@ -6715,7 +6737,9 @@
                 else if (event.type === 'audio') {
                     rate = event.sample_rate || rate;
                     const bytes = Uint8Array.from(atob(event.pcm16), c => c.charCodeAt(0));
-                    parts.push(new Int16Array(bytes.buffer));
+                    const part = new Int16Array(bytes.buffer);
+                    parts.push(part);
+                    play(part, rate);
                 } else if (event.type === 'error') throw new Error(event.detail);
                 else if (event.type === 'done') finished = true;
             };
@@ -6733,10 +6757,23 @@
             if (this.speechAudio[msg.id]) URL.revokeObjectURL(this.speechAudio[msg.id]);
             set('speechAudio', URL.createObjectURL(blob));
         } catch (e) {
-            set('speechError', 'Не вдалося озвучити: ' + (e.message || e));
+            if (e?.name !== 'AbortError') {
+                console.error('Speak transcription failed:', e);
+                set('speechError', 'Не вдалося озвучити: ' + (e.message || e));
+            }
         } finally {
             set('speechBusy', false); set('speechProgress', '');
+            const sessions = { ...(this._speechSessions || {}) };
+            delete sessions[msg.id];
+            this._speechSessions = sessions;
         }
+    },
+
+    stopSpeech(msg) {
+        const session = this._speechSessions?.[msg.id];
+        if (!session) return;
+        session.controller.abort();  // the server stops synthesising when the client goes away
+        try { session.player?.close(); } catch (e) { }
     },
 
     _wavBlob(parts, rate) {
