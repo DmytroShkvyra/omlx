@@ -151,6 +151,27 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
             await image.close()
 
 
+@audio.router.get('/v1/audio/speech/transcription/dub/{audio_id}/{kind}')
+async def dubbed_file(audio_id: str, kind: str):
+    """Fork modification: the dubbing result of a transcription ('audio' WAV or 'video')."""
+    from fastapi.responses import FileResponse
+    from . import recordings
+    if kind not in ('audio', 'video'):
+        raise HTTPException(404, detail='Невідомий тип файлу.')
+    try:
+        found = recordings.dub_file(audio_id, kind)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(410, detail=str(exc)) from exc
+    if found is None:
+        raise HTTPException(404, detail='Озвучки під відео для цього запису ще немає.')
+    types = {'.wav': 'audio/wav', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
+             '.mkv': 'video/x-matroska'}
+    return FileResponse(found, media_type=types.get(found.suffix.lower(), 'application/octet-stream'),
+                        filename=f'dub-{audio_id[:8]}{found.suffix.lower()}')
+
+
 @audio.router.post('/v1/audio/speech/transcription')
 async def speak_transcription(request: Request, payload: dict = Body(...)):
     """Fork modification: speak a transcription with Higgs Audio v3, cloning each speaker.
@@ -158,7 +179,9 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
     Body: {"model": STT model id, "audio_id": kept recording, "meta": {model_text,
     annotations, translation_annotations, diarize}, "use_translation": bool,
     "language": recognition language, "tts_model": optional TTS model id,
-    "fillers": "pause" (default) | "drop" | "keep" for hesitation sounds like "е-е"}."""
+    "fillers": "pause" (default) | "drop" | "keep" for hesitation sounds like "е-е",
+    "mode": "speak" (default) | "dub" — dub places every phrase at its original time in
+    a track as long as the recording and, for a kept video, replaces its sound}."""
     from fastapi.responses import Response
     from omlx.engine.tts import TTSEngine
     from . import recordings
@@ -194,13 +217,29 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
     log = logging.getLogger('omlx.transcription.speech')
     started = _time.monotonic()
     fillers = payload.get('fillers') if payload.get('fillers') in ('pause', 'drop', 'keep') else 'pause'
-    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s, fillers=%s',
+    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s, fillers=%s, mode=%s',
              payload.get('audio_id'), tts_id, len(meta.get('annotations') or []),
-             bool(payload.get('use_translation')), bool(payload.get('stream')), fillers)
+             bool(payload.get('use_translation')), bool(payload.get('stream')), fillers,
+             payload.get('mode') or 'speak')
+
+    dubbing = payload.get('mode') == 'dub'
+    timing_engine = None
+    if dubbing:
+        # Parakeet gives word times of the original; without it phrases are
+        # placed by the speech stretches Sortformer hears.
+        for model_id in [m for m in pool.get_model_ids() if 'parakeet' in m.lower()]:
+            try:
+                candidate = await pool.get_engine(audio._resolve_model(model_id))
+            except Exception:
+                continue
+            if isinstance(candidate, STTEngine):
+                timing_engine = candidate
+                break
+    engines = [e for e in (stt_engine, tts_engine, timing_engine) if e is not None]
 
     async def pinned(events):
         pins = [(engine, engine._begin_activity('speaking', detail='Voice synthesis of a transcription'))
-                for engine in (stt_engine, tts_engine)]
+                for engine in engines]
         stt_engine.begin_diarize_session()
         try:
             async for event in events:
@@ -216,6 +255,36 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
 
     options = dict(use_translation=bool(payload.get('use_translation')), language=payload.get('language') or None,
                    fillers=fillers)
+    if dubbing:
+        from .dubbing import dub_parts, export
+        audio_id = payload.get('audio_id')
+
+        async def dub_lines():
+            try:
+                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta,
+                                                    timing_engine=timing_engine, **options)):
+                    if await request.is_disconnected():
+                        return
+                    if event[0] == 'progress':
+                        yield json.dumps({'type': 'progress', 'message': event[1]}, ensure_ascii=False) + '\n'
+                        continue
+                    _, track, rate, stats = event
+                    yield json.dumps({'type': 'progress', 'message': 'Збираю відео з новою доріжкою…'},
+                                     ensure_ascii=False) + '\n'
+                    import asyncio as _asyncio
+                    files = await _asyncio.to_thread(export, track, rate, audio_id)
+                    base = f'/v1/audio/speech/transcription/dub/{audio_id}'
+                    yield json.dumps({'type': 'dub', 'seconds': round(len(track) / rate, 1), 'stats': stats,
+                                      'audio_url': base + '/audio',
+                                      'video_url': base + '/video' if files['video'] else None,
+                                      'video_name': files['video'].name if files['video'] else None},
+                                     ensure_ascii=False) + '\n'
+                yield json.dumps({'type': 'done'}) + '\n'
+            except Exception as exc:
+                yield json.dumps({'type': 'error', 'detail': str(exc)[:500]}, ensure_ascii=False) + '\n'
+
+        return StreamingResponse(dub_lines(), media_type='application/x-ndjson',
+                                 headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-cache'})
     if payload.get('stream'):
         import base64
         import numpy as np

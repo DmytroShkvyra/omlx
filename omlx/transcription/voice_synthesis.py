@@ -203,6 +203,151 @@ def to_wav_bytes(audio, sample_rate):
     return buffer.getvalue()
 
 
+class Voices:
+    """The cloned voices of one recording's speakers, with checked synthesis.
+
+    prepare() finds every speaker's reference in the recording; speak() renders
+    one piece, hears it back with Nemotron and redoes it when it slipped into
+    another language or read something else; each speaker's first good longer
+    piece becomes a second, target-language reference (the anchor)."""
+
+    def __init__(self, stt_engine, tts_engine, folder, language=None):
+        from omlx.engine_core import get_mlx_executor
+        self.stt_engine, self.tts_model = stt_engine, tts_engine._model
+        self.folder, self.language = Path(folder), language
+        self.loop, self.executor = asyncio.get_running_loop(), get_mlx_executor()
+        self.sample_rate = self.tts_model.sample_rate
+        self.references, self.anchors, self.ready = {}, {}, {}
+        self.mapping, self.spans, self.fallback, self.probs = {}, {}, None, None
+        self.tried_anchor, self.retried = set(), 0
+        self.check = self.folder / 'check.wav'
+
+    async def prepare(self, samples, meta, speakers):
+        """Speaker activity of the whole recording and one reference per speaker in speakers."""
+        import soundfile as sf
+        from .diarization import ORIGINAL_LANGUAGE_PROMPT
+        self.probs = await self.loop.run_in_executor(self.executor, speaker_activity,
+                                                     self.stt_engine._model, samples)
+        self.spans = reference_spans(self.probs)
+        if not self.spans:
+            raise ValueError('У записі не знайдено мовлення для зразка голосу.')
+        self.fallback = max(self.spans, key=lambda slot: self.spans[slot][1] - self.spans[slot][0])
+        if meta.get('diarize'):
+            self.mapping = speaker_mapping(meta.get('model_text') or '', self.probs)
+        else:
+            self.mapping = {None: int(np.argmax(self.probs.sum(axis=0)))}
+        for speaker in speakers:
+            slot = self.slot(speaker)
+            if slot in self.references:
+                continue
+            start, end = self.spans[slot]
+            clip = self.folder / f'speaker-{slot}.wav'
+            sf.write(str(clip), samples[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)], SAMPLE_RATE)
+            heard = await self.stt_engine.transcribe(str(clip), language=self.language, task='asr',
+                                                     prompt=ORIGINAL_LANGUAGE_PROMPT)
+            codes = await self.loop.run_in_executor(self.executor, self.tts_model.encode_reference_audio, str(clip))
+            self.references[slot] = (codes, strip_marks(heard.get('text') or '').strip() or None)
+
+    def slot(self, speaker):
+        slot = self.mapping.get(speaker, self.fallback)
+        return slot if slot in self.spans else self.fallback
+
+    def _render(self, text, refs, seed):
+        if len(refs) == 1:
+            stream = self.tts_model.generate(text=text, ref_audio_codes=refs[0][0], ref_text=refs[0][1],
+                                             temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
+        else:
+            stream = self.tts_model.generate(text=text, references=[{'codes': c, 'text': t} for c, t in refs],
+                                             temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
+        chunks = [np.asarray(result.audio, dtype=np.float32) for result in stream]
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+
+    async def speak(self, piece, slot):
+        """(audio, score): up to MAX_ATTEMPTS seeds, each heard back by Nemotron; the best is kept."""
+        import soundfile as sf
+        from .diarization import ORIGINAL_LANGUAGE_PROMPT
+        plain = [self.references[slot]]
+        plans = [plain] * MAX_ATTEMPTS
+        if slot in self.anchors:
+            # The target-language anchor right before the text keeps the language
+            # (short replies came out right 5 of 5 times with it, 0-3 without).
+            anchored = plain + [self.anchors[slot]]
+            plans = [anchored, anchored, plain]
+            wanted, anchor_words = spoken_words(piece), spoken_words(self.anchors[slot][1])
+            if wanted and anchor_words[:1] == wanted[:1]:
+                # A piece that opens like the anchor ("Гаразд." vs "Гаразд. Тобто…")
+                # can be read as the whole anchor again: the anchor goes first
+                # then, so the text directly follows the original reference.
+                plans = [[self.anchors[slot]] + plain, plain, anchored]
+        if len(spoken_words(piece)) <= 2:
+            # One-word replies slip most often and cost about a second each.
+            plans = plans * 2
+        best, best_score = None, -2.0
+        for attempt, refs in enumerate(plans):
+            audio = tidy(await self.loop.run_in_executor(self.executor, self._render, piece, refs,
+                                                         7 + 101 * attempt), self.sample_rate)
+            if not spoken_words(piece):
+                return audio, 1.0
+            sf.write(str(self.check), audio, self.sample_rate)
+            heard = await self.stt_engine.transcribe(str(self.check), language=None, task='asr',
+                                                     prompt=ORIGINAL_LANGUAGE_PROMPT)
+            score = judge(piece, strip_marks(heard.get('text') or ''), len(audio) / self.sample_rate)
+            if score > best_score:
+                best, best_score = audio, score
+            if score >= GOOD_MATCH:
+                break
+            self.retried += 1
+        return best, best_score
+
+    @staticmethod
+    def anchor_worthy(piece):
+        return (len(spoken_words(piece)) >= ANCHOR_MIN_WORDS and '<|sfx:' not in piece
+                and '<|style:' not in piece)
+
+    async def remember(self, slot, piece, audio, score):
+        import soundfile as sf
+        if slot not in self.anchors and score >= GOOD_MATCH and len(audio) >= ANCHOR_MIN_SECONDS * self.sample_rate:
+            sf.write(str(self.check), audio, self.sample_rate)
+            codes = await self.loop.run_in_executor(self.executor, self.tts_model.encode_reference_audio,
+                                                    str(self.check))
+            self.anchors[slot] = (codes, ' '.join(_TAG.sub(' ', piece).split()))
+
+    async def take(self, key, piece, slot, later=()):
+        """Audio of one piece. later: the following (key, piece, slot) items; a speaker
+        who opens with a short reply gets their first longer piece synthesised ahead,
+        so the reply already has a target-language anchor to follow."""
+        if slot not in self.anchors and slot not in self.tried_anchor and not self.anchor_worthy(piece):
+            self.tried_anchor.add(slot)
+            ahead = next(((k, p) for k, p, s in later if s == slot and self.anchor_worthy(p)), None)
+            if ahead is not None:
+                audio, score = await self.speak(ahead[1], slot)
+                self.ready[ahead[0]] = audio
+                await self.remember(slot, ahead[1], audio, score)
+        if key in self.ready:
+            return self.ready.pop(key)
+        audio, score = await self.speak(piece, slot)
+        if self.anchor_worthy(piece):
+            await self.remember(slot, piece, audio, score)
+        return audio
+
+
+def load_recording(recording):
+    import soundfile as sf
+    samples, rate = sf.read(str(recording), dtype='float32')
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    if rate != SAMPLE_RATE:
+        raise ValueError('Збережений запис має неочікувану частоту дискретизації.')
+    return samples
+
+
+def spoken_turns(meta, use_translation):
+    annotations = meta.get('annotations') or []
+    if use_translation and meta.get('translation_annotations'):
+        return meta['translation_annotations']
+    return annotations
+
+
 async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
                            fillers='pause'):
     """Yield ('progress', message) and ('audio', float32 array, sample_rate) events.
@@ -211,148 +356,33 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
     every piece is yielded as soon as it is ready, so long transcriptions
     stream instead of being rejected. Hesitation sounds ("е-е", "ем") become
     pauses unless fillers is 'keep' ('drop' removes them without a pause)."""
-    import soundfile as sf
-    from omlx.engine_core import get_mlx_executor
-    from .diarization import ORIGINAL_LANGUAGE_PROMPT
-
-    annotations = meta.get('annotations') or []
-    if use_translation and meta.get('translation_annotations'):
-        turns = meta['translation_annotations']
-    else:
-        turns = annotations
+    turns = spoken_turns(meta, use_translation)
     script = [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn, fillers)} for turn in turns
               if (turn.get('text') or '').strip()]
     script = [item for item in script if item['text'].strip()]
     if not script:
         raise ValueError('Немає тексту для озвучення.')
-    samples, rate = sf.read(str(recording), dtype='float32')
-    if samples.ndim > 1:
-        samples = samples.mean(axis=1)
-    if rate != SAMPLE_RATE:
-        raise ValueError('Збережений запис має неочікувану частоту дискретизації.')
-
-    loop = asyncio.get_running_loop()
-    executor = get_mlx_executor()
-    stt_model, tts_model = stt_engine._model, tts_engine._model
+    samples = load_recording(recording)
     yield ('progress', 'Визначаю мовців і шукаю зразки їхніх голосів…')
-    probs = await loop.run_in_executor(executor, speaker_activity, stt_model, samples)
-    spans = reference_spans(probs)
-    if not spans:
-        raise ValueError('У записі не знайдено мовлення для зразка голосу.')
-    fallback = max(spans, key=lambda slot: spans[slot][1] - spans[slot][0])
-    if meta.get('diarize'):
-        mapping = speaker_mapping(meta.get('model_text') or '', probs)
-    else:
-        mapping = {None: int(np.argmax(probs.sum(axis=0)))}
-
-    references = {}
     with tempfile.TemporaryDirectory() as folder:
-        for item in script:
-            slot = mapping.get(item['speaker'], fallback)
-            slot = slot if slot in spans else fallback
-            item['slot'] = slot
-            if slot in references:
-                continue
-            start, end = spans[slot]
-            clip = Path(folder) / f'speaker-{slot}.wav'
-            sf.write(str(clip), samples[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)], SAMPLE_RATE)
-            heard = await stt_engine.transcribe(str(clip), language=language, task='asr',
-                                                prompt=ORIGINAL_LANGUAGE_PROMPT)
-            codes = await loop.run_in_executor(executor, tts_model.encode_reference_audio, str(clip))
-            references[slot] = (codes, strip_marks(heard.get('text') or '').strip() or None)
-
-        def render(text, refs, seed):
-            if len(refs) == 1:
-                stream = tts_model.generate(text=text, ref_audio_codes=refs[0][0], ref_text=refs[0][1],
-                                            temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
-            else:
-                stream = tts_model.generate(text=text, references=[{'codes': c, 'text': t} for c, t in refs],
-                                            temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
-            chunks = [np.asarray(result.audio, dtype=np.float32) for result in stream]
-            return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
-
-        sample_rate = tts_model.sample_rate
+        voices = Voices(stt_engine, tts_engine, folder, language)
+        await voices.prepare(samples, meta, [item['speaker'] for item in script])
+        sample_rate = voices.sample_rate
         turn_gap = np.zeros(int(TURN_GAP_SECONDS * sample_rate), dtype=np.float32)
         piece_gap = np.zeros(int(PIECE_GAP_SECONDS * sample_rate), dtype=np.float32)
-        pieces = [(item, piece) for item in script for piece in split_pieces(item['text'])]
-        anchors = {}  # slot -> (codes, text): the speaker's first good piece in the target language
-        ready = {}    # piece index -> audio synthesised ahead of its turn (an anchor candidate)
-        check = Path(folder) / 'check.wav'
-        retried = 0
-
-        async def speak(piece, slot):
-            # Up to MAX_ATTEMPTS seeds; each result is heard back by Nemotron and the
-            # best kept, so a piece that slid into another language is redone.
-            nonlocal retried
-            plain = [references[slot]]
-            plans = [plain] * MAX_ATTEMPTS
-            if slot in anchors:
-                # The target-language anchor right before the text keeps the language
-                # (short replies came out right 5 of 5 times with it, 0-3 without).
-                anchored = plain + [anchors[slot]]
-                plans = [anchored, anchored, plain]
-                wanted, anchor_words = spoken_words(piece), spoken_words(anchors[slot][1])
-                if wanted and anchor_words[:1] == wanted[:1]:
-                    # A piece that opens like the anchor ("Гаразд." vs "Гаразд. Тобто…")
-                    # can be read as the whole anchor again: the anchor goes first
-                    # then, so the text directly follows the original reference.
-                    plans = [[anchors[slot]] + plain, plain, anchored]
-            if len(spoken_words(piece)) <= 2:
-                # One-word replies slip most often and cost about a second each.
-                plans = plans * 2
-            best, best_score = None, -2.0
-            for attempt, refs in enumerate(plans):
-                audio = tidy(await loop.run_in_executor(executor, render, piece, refs, 7 + 101 * attempt),
-                             sample_rate)
-                if not spoken_words(piece):
-                    return audio, 1.0
-                sf.write(str(check), audio, sample_rate)
-                heard = await stt_engine.transcribe(str(check), language=None, task='asr',
-                                                    prompt=ORIGINAL_LANGUAGE_PROMPT)
-                score = judge(piece, strip_marks(heard.get('text') or ''), len(audio) / sample_rate)
-                if score > best_score:
-                    best, best_score = audio, score
-                if score >= GOOD_MATCH:
-                    break
-                retried += 1
-            return best, best_score
-
-        def anchor_worthy(piece):
-            return (len(spoken_words(piece)) >= ANCHOR_MIN_WORDS and '<|sfx:' not in piece
-                    and '<|style:' not in piece)
-
-        async def remember(slot, piece, audio, score):
-            if slot not in anchors and score >= GOOD_MATCH and len(audio) >= ANCHOR_MIN_SECONDS * sample_rate:
-                sf.write(str(check), audio, sample_rate)
-                codes = await loop.run_in_executor(executor, tts_model.encode_reference_audio, str(check))
-                anchors[slot] = (codes, ' '.join(_TAG.sub(' ', piece).split()))
-
-        tried_anchor = set()
-        for index, (item, piece) in enumerate(pieces):
+        pieces = [(item, piece, voices.slot(item['speaker'])) for item in script
+                  for piece in split_pieces(item['text'])]
+        items = [(index, piece, slot) for index, (_, piece, slot) in enumerate(pieces)]
+        for index, (item, piece, slot) in enumerate(pieces):
             yield ('progress', f'Озвучую частину {index + 1} з {len(pieces)} '
-                               f'({len(references)} голос(и) мовців)…')
-            slot = item['slot']
-            if slot not in anchors and slot not in tried_anchor and not anchor_worthy(piece):
-                # A speaker who opens with a short reply: synthesise their first
-                # longer piece ahead of time, so the reply already has a
-                # target-language reference to follow.
-                tried_anchor.add(slot)
-                ahead = next((j for j in range(index + 1, len(pieces))
-                              if pieces[j][0]['slot'] == slot and anchor_worthy(pieces[j][1])), None)
-                if ahead is not None:
-                    audio, score = await speak(pieces[ahead][1], slot)
-                    ready[ahead] = audio
-                    await remember(slot, pieces[ahead][1], audio, score)
-            if index in ready:
-                audio = ready.pop(index)
-            else:
-                audio, score = await speak(piece, slot)
-                if anchor_worthy(piece):
-                    await remember(slot, piece, audio, score)
+                               f'({len(voices.references)} голос(и) мовців)…')
+            audio = await voices.take(index, piece, slot, items[index + 1:])
             last_of_turn = index + 1 == len(pieces) or pieces[index + 1][0] is not item
             yield ('audio', np.concatenate([audio, turn_gap if last_of_turn else piece_gap]), sample_rate)
-        if retried:
-            logger.info('Voice synthesis: %d regenerations for %d pieces after the check', retried, len(pieces))
+        if voices.retried:
+            logger.info('Voice synthesis: %d regenerations for %d pieces after the check',
+                        voices.retried, len(pieces))
+
 
 
 async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,

@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Dubbing: word timing, phrase planning, fitting and export (models stubbed)."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import soundfile as sf
+
+from omlx.transcription import recordings
+from omlx.transcription.dubbing import (dub_parts, export, plan_phrases, source_word_times, timed_words,
+                                        with_speed, wsola)
+from omlx.transcription.nonverbal import annotate
+from tests.transcription.test_microphone_diarization import ARTIFACTS
+from tests.transcription.test_voice_synthesis import FakeSTT, FakeTTS, runs
+
+
+def tokens(*items):
+    return types.SimpleNamespace(sentences=[types.SimpleNamespace(tokens=[
+        types.SimpleNamespace(text=t, start=s, end=e) for t, s, e in items])])
+
+
+class TimingTests(unittest.TestCase):
+    def test_tokens_become_words(self):
+        aligned = tokens((' The', 0.0, 0.2), (' C', 0.3, 0.4), ('P', 0.4, 0.5), ('U,', 0.5, 0.7), (' ok', 1.0, 1.2))
+        self.assertEqual(timed_words(aligned), [('the', 0.0, 0.2), ('cpu', 0.3, 0.7), ('ok', 1.0, 1.2)])
+
+    def test_matched_words_take_their_times_and_the_rest_are_spread_between(self):
+        timed = [('so', 1.0, 1.2), ('we', 1.3, 1.4), ('test', 3.0, 3.4)]
+        times = source_word_times(['So', 'we', 'quickly', 'really', 'test'], timed, 10.0)
+        self.assertEqual(times[0], (1.0, 1.2))
+        self.assertEqual(times[4], (3.0, 3.4))
+        self.assertAlmostEqual(times[2][0], 1.4)
+        self.assertAlmostEqual(times[3][1], 3.0)
+
+    def test_without_word_times_words_are_spread_over_speech(self):
+        voiced = np.zeros(100, dtype=bool)
+        voiced[50:75] = True  # speech from 4.0 to 6.0 s
+        times = source_word_times(['one', 'two', 'three', 'four'], [], 8.0, voiced)
+        self.assertGreaterEqual(times[0][0], 4.0)
+        self.assertLessEqual(times[-1][1], 6.0 + 1e-6)
+
+
+class PlanTests(unittest.TestCase):
+    def test_translated_sentences_follow_the_original_sentences(self):
+        source = annotate('<spk:0> First part here. Second part. <spk:1> Third one now.', True)
+        target = [{**turn, 'text': text, 'marks': [], 'spans': []} for turn, text in
+                  zip(source, ['Перша частина тут. Друга частина.', 'Третя зараз.'])]
+        times = [(0.5, 0.8), (0.9, 1.1), (1.2, 1.5), (4.0, 4.3), (4.4, 4.9), (9.0, 9.2), (9.3, 9.5), (9.6, 9.9)]
+        phrases = plan_phrases(source, target, times)
+        self.assertEqual([(p['start'], p['end'], p['speaker'], p['text']) for p in phrases], [
+            (0.5, 1.5, 0, 'Перша частина тут.'), (4.0, 4.9, 0, 'Друга частина.'), (9.0, 9.9, 1, 'Третя зараз.')])
+
+    def test_a_longer_translation_groups_sentences_onto_one_original(self):
+        source = annotate('Hello there friends.', False)
+        target = [{'text': 'Привіт. Друзі мої.', 'marks': [], 'spans': []}]
+        phrases = plan_phrases(source, target, [(1.0, 1.3), (1.4, 1.6), (1.7, 2.2)])
+        self.assertEqual([(p['start'], p['end'], p['text']) for p in phrases],
+                         [(1.0, 2.2, 'Привіт. Друзі мої.')])
+
+    def test_speed_tag_goes_after_the_leading_tags_of_every_sentence(self):
+        self.assertEqual(with_speed('<|emotion:sadness|>Перше. Друге <|prosody:pause|> тут.'),
+                         '<|emotion:sadness|><|prosody:speed_fast|>Перше. <|prosody:speed_fast|>Друге <|prosody:pause|> тут.')
+
+
+class StretchTests(unittest.TestCase):
+    def test_wsola_changes_length_but_not_pitch(self):
+        rate = 24000
+        tone = np.sin(2 * np.pi * 200 * np.arange(rate * 2) / rate).astype(np.float32) * 0.5
+        fast = wsola(tone, 1.25, rate)
+        self.assertAlmostEqual(len(fast) / rate, 1.6, places=2)
+        spectrum = np.abs(np.fft.rfft(fast[2400:-2400]))
+        self.assertAlmostEqual(np.argmax(spectrum) * rate / len(fast[2400:-2400]), 200, delta=3)
+
+
+class DubTests(unittest.IsolatedAsyncioTestCase):
+    async def dub(self, seconds_per_word, text='So we test. Then we stop.', duration=10):
+        tts = FakeTTS(seconds=lambda t: seconds_per_word * len(t.split()))
+        stt = FakeSTT(tts)
+        meta = {'diarize': False, 'model_text': text, 'annotations': annotate(text, False)}
+        timing = types.SimpleNamespace(_model=types.SimpleNamespace(generate=lambda path, **kw: tokens(
+            (' so', 1.0, 1.2), (' we', 1.2, 1.4), (' test.', 1.4, 1.9), (' then', 6.0, 6.2), (' we', 6.2, 6.4),
+            (' stop.', 6.4, 6.9))))
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * duration, dtype=np.float32), 16000)
+            with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))):
+                events = [e async for e in dub_parts(stt, types.SimpleNamespace(_model=tts), recording, meta,
+                                                     timing_engine=timing)]
+        return events[-1]
+
+    async def test_phrases_start_where_the_original_did_and_the_track_is_as_long(self):
+        _, track, rate, stats = await self.dub(0.3)
+        self.assertEqual(len(track), 10 * rate + 1)
+        voiced = np.flatnonzero(np.abs(track) > 0.01)
+        self.assertAlmostEqual(voiced[0] / rate, 1.05, delta=0.06)   # tidy keeps 50 ms of lead-in
+        second = voiced[voiced > 3 * rate]
+        self.assertAlmostEqual(second[0] / rate, 6.05, delta=0.06)
+        self.assertEqual(stats['stretched'], 0)
+        self.assertEqual(stats['timing'], 'parakeet')
+
+    async def test_too_long_phrases_are_sped_up_and_never_overlap(self):
+        _, track, rate, stats = await self.dub(1.6)   # 4.8 s of speech for slots of 3.9 and 4 s
+        self.assertEqual(stats['stretched'], 1)
+        self.assertLessEqual(len(track), 10 * rate + 1, 'nothing runs past the end of the video')
+        self.assertEqual(stats['late_max'], 0.0)
+
+
+class ExportTests(unittest.TestCase):
+    @unittest.skipUnless(recordings.tool('ffmpeg'), 'needs ffmpeg')
+    def test_video_is_kept_and_gets_the_new_track_only(self):
+        ffmpeg = recordings.tool('ffmpeg')
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \
+                patch.object(recordings, '_directory', return_value=Path(folder)):
+            source = Path(folder) / 'upload.mp4'
+            subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:d=2', '-f', 'lavfi',
+                            '-i', 'sine=f=300:d=2', '-shortest', '-c:v', 'libx264', '-c:a', 'aac', str(source)],
+                           check=True)
+            audio_id = recordings.store(source)
+            self.assertIsNotNone(recordings.video(audio_id))
+            files = export(np.zeros(48000, dtype=np.float32), 24000, audio_id)
+            self.assertEqual(recordings.dub_file(audio_id, 'video'), files['video'])
+            probe = subprocess.run([recordings.tool('ffprobe'), '-v', 'error', '-show_entries', 'stream=codec_type',
+                                    '-of', 'csv=p=0', str(files['video'])], capture_output=True, text=True).stdout
+            self.assertEqual(sorted(probe.split()), ['audio', 'video'])
+
+    def test_audio_upload_keeps_no_video_and_prune_removes_dub_files(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \
+                patch.object(recordings, '_directory', return_value=Path(folder)), \
+                patch.object(recordings, 'MAX_RECORDINGS', 1):
+            ids = []
+            for index in range(2):
+                source = Path(folder) / f's{index}.wav'
+                sf.write(source, np.zeros(160, dtype=np.float32), 16000)
+                ids.append(recordings.store(source, move=True))
+                (Path(folder) / f'{ids[-1]}.dub.wav').write_bytes(b'x')
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()),
+                             sorted([f'{ids[1]}.wav', f'{ids[1]}.dub.wav']))
+            self.assertIsNone(recordings.video(ids[1]))
+
+
+if __name__ == '__main__':
+    unittest.main()
+

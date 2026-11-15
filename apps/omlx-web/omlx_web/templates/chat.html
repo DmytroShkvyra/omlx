@@ -1732,6 +1732,12 @@
                                         title="Озвучити клонованими голосами мовців, зі звуками й емоціями (Higgs Audio v3)">
                                         <i data-lucide="volume-2" class="w-4 h-4"></i>
                                     </button>
+                                    <button x-show="msg._transcriptionMeta?.audio_id" @click="dubTranscription(msg)"
+                                        :disabled="isSpeechBusy(msg)"
+                                        class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
+                                        title="Озвучка під відео: кожна репліка на місці оригінальної, звук оригіналу повністю замінено">
+                                        <i data-lucide="film" class="w-4 h-4"></i>
+                                    </button>
                                     <button @click="copyMarkdown(msg)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
                                         title="{{ t('chat.copy_tooltip') }}">
@@ -1825,7 +1831,7 @@
                             </div>
                             <!-- Fork: spoken transcription (Higgs Audio v3). Right under the header that holds
                                  the button: a long transcript would push it out of sight at the bottom. -->
-                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || isSpeechBusy(msg) || speechError[msg.id] || speechPlayback[msg.id])">
+                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || isSpeechBusy(msg) || speechError[msg.id] || speechPlayback[msg.id] || msg._transcriptionMeta.dub)">
                                 <div class="mb-2 flex flex-col gap-1 rounded-lg border border-line px-3 py-2">
                                     <div x-show="isSpeechBusy(msg) || speechPlayback[msg.id]" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
                                         <span class="inline-block w-2 h-2 rounded-full" :class="speechPlayback[msg.id]?.state === 'paused' ? '' : 'animate-pulse'" style="background:var(--accent, #4f8cff)"></span>
@@ -1847,6 +1853,17 @@
                                     <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
                                     <!-- Playing the full recording ends the live playback, so the two never overlap. -->
                                     <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" @play="stopSpeech(msg)" class="w-full"></audio>
+                                    <div x-show="msg._transcriptionMeta?.dub" class="flex flex-col gap-1.5 text-xs" style="color:var(--text-secondary)">
+                                        <div class="flex flex-wrap items-center gap-1.5">
+                                            <span x-text="'Озвучка під відео (' + speechClock(msg._transcriptionMeta?.dub?.seconds) + ')' + (msg._transcriptionMeta?.dub?.video_url ? '' : ' — оригінал без відео, лише доріжка тієї ж довжини')"></span>
+                                            <button @click="openDub(msg, msg._transcriptionMeta?.dub?.video_url ? 'video' : 'audio', false)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Переглянути</button>
+                                            <button x-show="msg._transcriptionMeta?.dub?.video_url" @click="openDub(msg, 'video', true)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити відео</button>
+                                            <button @click="openDub(msg, 'audio', true)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити доріжку (WAV)</button>
+                                            <span x-show="dubLoading[msg.id]">Завантажую…</span>
+                                        </div>
+                                        <video x-show="dubPreview[msg.id]?.kind === 'video'" controls :src="dubPreview[msg.id]?.kind === 'video' ? dubPreview[msg.id].url : ''" class="w-full rounded"></video>
+                                        <audio x-show="dubPreview[msg.id]?.kind === 'audio'" controls :src="dubPreview[msg.id]?.kind === 'audio' ? dubPreview[msg.id].url : ''" class="w-full"></audio>
+                                    </div>
                                 </div>
                             </template>
                             <!-- Thinking bubble (collapsed by default) -->
@@ -3152,7 +3169,7 @@
             // Fork: Nemotron non-speech/style marks, each option remembered.
             soundsUpload: false,     // ask for [сміх]/[кашель]… on every request
             // Fork: spoken transcriptions, per message id (not persisted: blob URLs).
-            speechAudio: {}, speechBusy: {}, speechError: {}, speechProgress: {}, speechPlayback: {},
+            speechAudio: {}, speechBusy: {}, speechError: {}, speechProgress: {}, speechPlayback: {}, dubPreview: {}, dubLoading: {},
             stylesUpload: false,     // ask for and show speaking-style marks
             rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
             fillerPauses: true,      // speak hesitations ("е-е") as pauses
@@ -6802,6 +6819,103 @@
             this._speechTick(msg);  // ends the session now if nothing is left to play
         }
     },
+
+    async dubTranscription(msg) {
+        // Dubbing: every phrase at its original time, the original sound replaced.
+        const meta = msg?._transcriptionMeta;
+        if (!meta?.audio_id || this.isSpeechBusy(msg)) return;
+        this.stopSpeech(msg);
+        const set = (field, value) => { this[field] = { ...this[field], [msg.id]: value }; };
+        set('speechBusy', true); set('speechError', ''); set('speechProgress', 'Готую озвучку під відео…');
+        const controller = new AbortController();
+        this._speechSessions = { ...(this._speechSessions || {}), [msg.id]: { controller, player: null } };
+        try {
+            const response = await fetch('/v1/audio/speech/transcription', {
+                method: 'POST', signal: controller.signal,
+                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.getApiKey() },
+                body: JSON.stringify({ model: meta.stt_model, audio_id: meta.audio_id, meta, stream: true, mode: 'dub',
+                    use_translation: Array.isArray(meta.translation_annotations), language: meta.language,
+                    fillers: this.fillerPauses ? 'pause' : 'keep' }),
+            });
+            if (!response.ok) {
+                let detail = '';
+                try { detail = (await response.json()).detail; } catch (e) { }
+                throw new Error((typeof detail === 'string' && detail) || ('HTTP ' + response.status));
+            }
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '', finished = false;
+            const handle = (line) => {
+                if (!line.trim()) return;
+                const event = JSON.parse(line);
+                if (event.type === 'progress') set('speechProgress', event.message);
+                else if (event.type === 'dub') {
+                    // Kept with the message, so the result is still there after a reload.
+                    msg._transcriptionMeta = { ...meta, dub: { audio_url: event.audio_url, video_url: event.video_url,
+                        video_name: event.video_name, seconds: event.seconds, stats: event.stats,
+                        made: new Date().toISOString() } };
+                    set('dubPreview', '');
+                    this.saveCurrentChat?.();
+                } else if (event.type === 'error') throw new Error(event.detail);
+                else if (event.type === 'done') finished = true;
+            };
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() || '';
+                lines.forEach(handle);
+            }
+            handle(buffer);
+            if (!finished) throw new Error('з’єднання обірвалося до завершення озвучки');
+        } catch (e) {
+            if (e?.name !== 'AbortError') {
+                console.error('Dubbing failed:', e);
+                set('speechError', 'Не вдалося зробити озвучку під відео: ' + (e.message || e));
+            }
+        } finally {
+            set('speechBusy', false); set('speechProgress', '');
+            const sessions = { ...(this._speechSessions || {}) };
+            delete sessions[msg.id];
+            this._speechSessions = sessions;
+        }
+    },
+
+    async openDub(msg, kind, download) {
+        // Fetched with the API key (a plain link or <video src> cannot send it).
+        const dub = msg?._transcriptionMeta?.dub;
+        const url = kind === 'video' ? dub?.video_url : dub?.audio_url;
+        if (!url) return;
+        const set = (field, value) => { this[field] = { ...this[field], [msg.id]: value }; };
+        set('speechError', ''); set('dubLoading', kind);
+        try {
+            const response = await fetch(url, { headers: { 'Authorization': 'Bearer ' + this.getApiKey() } });
+            if (!response.ok) {
+                let detail = '';
+                try { detail = (await response.json()).detail; } catch (e) { }
+                throw new Error((typeof detail === 'string' && detail) || ('HTTP ' + response.status));
+            }
+            const blob = await response.blob();
+            const local = URL.createObjectURL(blob);
+            if (download) {
+                const link = document.createElement('a');
+                link.href = local;
+                link.download = kind === 'video' ? ('dub-' + (dub.video_name || 'video.mp4').replace(/^[0-9a-f]+\.dub/, 'video'))
+                    : 'dub-track.wav';
+                document.body.appendChild(link); link.click(); link.remove();
+                setTimeout(() => URL.revokeObjectURL(local), 60000);
+            } else {
+                if (this.dubPreview[msg.id]?.url) URL.revokeObjectURL(this.dubPreview[msg.id].url);
+                set('dubPreview', { kind, url: local });
+            }
+        } catch (e) {
+            set('speechError', 'Не вдалося отримати файл озвучки: ' + (e.message || e));
+        } finally {
+            set('dubLoading', '');
+        }
+    },
+
 
     _speechTick(msg) {
         // Playback bookkeeping, 4 times a second: hold the clock while synthesis

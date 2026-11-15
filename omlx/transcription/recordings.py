@@ -5,7 +5,9 @@
 Voice references are cut from the original recording when the user asks to
 speak a transcription, so the audio must outlive the request that produced
 the transcript. Only the newest MAX_RECORDINGS younger than MAX_AGE_DAYS are
-kept.
+kept. An uploaded video is kept next to its audio (a hard link, so no copy on
+the same disk; at most MAX_VIDEOS) for dubbing, and dubbing results live next
+to them: <id>.dub.wav and <id>.dub.<video suffix>.
 """
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import uuid
 from .runtime import runtime_directory
 
 MAX_RECORDINGS = 50
+MAX_VIDEOS = 5
 MAX_AGE_DAYS = 14
 _ID = re.compile(r'^[0-9a-f]{32}$')
 
@@ -27,11 +30,51 @@ def _directory():
 
 
 def _prune(directory):
-    files = sorted(directory.glob('*.wav'), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted((p for p in directory.glob('*.wav') if _ID.match(p.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
     cutoff = time.time() - MAX_AGE_DAYS * 86400
     for index, path in enumerate(files):
         if index >= MAX_RECORDINGS or path.stat().st_mtime < cutoff:
-            path.unlink(missing_ok=True)
+            for sibling in directory.glob(path.stem + '.*'):  # its video and dubbing results
+                sibling.unlink(missing_ok=True)
+    videos = sorted(directory.glob('*.video.*'), key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in videos[MAX_VIDEOS:]:
+        audio_id = path.name.split('.')[0]
+        for sibling in [path, *directory.glob(audio_id + '.dub.*')]:
+            if sibling.suffix != '.wav':
+                sibling.unlink(missing_ok=True)
+
+
+def tool(name):
+    return shutil.which(name) or next(
+        (p for p in (f'/opt/homebrew/bin/{name}', f'/usr/local/bin/{name}') if os.path.exists(p)), None)
+
+
+def has_video(source):
+    """True for a real picture stream (not an MP3/M4A cover image)."""
+    import json
+    ffprobe = tool('ffprobe')
+    if ffprobe is None:
+        return False
+    try:
+        out = subprocess.run([ffprobe, '-v', 'error', '-select_streams', 'v', '-show_entries',
+                              'stream=index:stream_disposition=attached_pic', '-of', 'json', str(source)],
+                             capture_output=True, check=True, timeout=60).stdout
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return any(not (stream.get('disposition') or {}).get('attached_pic')
+               for stream in json.loads(out or b'{}').get('streams', []))
+
+
+def _keep_video(source, directory, audio_id):
+    suffix = Path(source).suffix.lower()
+    if not re.fullmatch(r'\.[a-z0-9]{1,5}', suffix) or not has_video(source):
+        return
+    target = directory / f'{audio_id}.video{suffix}'
+    try:
+        os.link(source, target)   # same disk: instant, no extra space
+    except OSError:
+        shutil.copy2(source, target)
 
 
 def store(source, move=False):
@@ -48,6 +91,10 @@ def store(source, move=False):
             raise RuntimeError('FFmpeg не знайдено: запис не збережено для озвучення.')
         subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', str(source), '-vn', '-ac', '1',
                         '-ar', '16000', '-c:a', 'pcm_s16le', str(target)], check=True, timeout=600)
+        try:
+            _keep_video(source, directory, audio_id)
+        except OSError:
+            pass  # dubbing then gives the audio track only
     _prune(directory)
     return audio_id
 
@@ -60,3 +107,18 @@ def path(audio_id):
         raise FileNotFoundError('Запис для озвучення вже видалено (зберігаються останні '
                                 f'{MAX_RECORDINGS} записів за {MAX_AGE_DAYS} днів).')
     return found
+
+
+def video(audio_id):
+    """The kept original video of a recording, or None."""
+    path(audio_id)
+    return next(iter(sorted(_directory().glob(f'{audio_id}.video.*'))), None)
+
+
+def dub_file(audio_id, kind):
+    """The dubbing result: kind 'audio' (WAV track) or 'video'; None when absent."""
+    path(audio_id)
+    if kind == 'audio':
+        found = _directory() / f'{audio_id}.dub.wav'
+        return found if found.exists() else None
+    return next((p for p in sorted(_directory().glob(f'{audio_id}.dub.*')) if p.suffix != '.wav'), None)

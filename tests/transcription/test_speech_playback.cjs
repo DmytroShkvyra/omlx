@@ -21,7 +21,7 @@ const msg={id:'m1',_transcriptionMeta:{audio_id:'a'.repeat(32),stt_model:'n',lan
 const part=seconds=>JSON.stringify({type:'audio',sample_rate:1000,
     pcm16:Buffer.from(new Int16Array(seconds*1000).buffer).toString('base64')})+'\n';
 const tick=()=>new Promise(r=>setTimeout(r,5));
-(async()=>{
+const first=(async()=>{
     let push;
     const body=new ReadableStream({start(c){push=c;}});
     global.fetch=async()=>new Response(body,{status:200});
@@ -57,4 +57,28 @@ const tick=()=>new Promise(r=>setTimeout(r,5));
     assert.equal(app.speechClock(125.7),'2:05');
     console.log('PASS: live speech playback outlives synthesis, holds for late parts, detects browser pauses');
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
+
+// Dubbing: posts mode 'dub', keeps the result with the message, fetches files with the key.
+first.then(async()=>{
+    const app2={...methods,speechAudio:{},speechBusy:{},speechError:{},speechProgress:{},speechPlayback:{},dubPreview:{},dubLoading:{},
+        fillerPauses:true,getApiKey:()=>'k',saved:0,saveCurrentChat(){this.saved++;}};
+    const msg2={id:'m2',_transcriptionMeta:{audio_id:'b'.repeat(32),stt_model:'n',language:'en',translation_annotations:[]}};
+    let sent;
+    global.fetch=async(url,options)=>{sent={url,body:JSON.parse(options.body)};
+        return new Response([{type:'progress',message:'Озвучую репліку 1 з 2'},
+            {type:'dub',seconds:61.5,audio_url:'/a',video_url:'/v',video_name:'x.dub.mp4',stats:{}},{type:'done'}]
+            .map(x=>JSON.stringify(x)).join('\n')+'\n',{status:200});};
+    await app2.dubTranscription(msg2);
+    assert.equal(sent.body.mode,'dub'); assert.equal(sent.body.use_translation,true);
+    assert.equal(msg2._transcriptionMeta.dub.video_url,'/v'); assert.equal(app2.saved,1);
+    assert.equal(app2.speechBusy.m2,false); assert.equal(app2.speechError.m2,'');
+    let headers;
+    global.fetch=async(url,options)=>{headers=options.headers;return new Response(new Blob(['x']),{status:200});};
+    global.URL.createObjectURL=()=>'blob:dub';
+    await app2.openDub(msg2,'video',false);
+    assert.equal(headers.Authorization,'Bearer k'); assert.deepEqual(app2.dubPreview.m2,{kind:'video',url:'blob:dub'});
+    assert(page.includes('@click="dubTranscription(msg)"'));
+    console.log('PASS: dubbing request, result kept with the message, files fetched with the API key');
+}).catch(error=>{console.error(error);process.exitCode=1;});
 
