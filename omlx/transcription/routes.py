@@ -8,7 +8,7 @@ from .runtime import is_nemotron_model, runtime_directory
 
 # Register before omlx.server imports and mounts the audio router, so the
 # normal inference authentication dependency also protects this endpoint.
-from fastapi import Body, File, Form, HTTPException, UploadFile
+from fastapi import Body, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from omlx.api import audio_routes as audio
 from omlx.engine.stt import STTEngine
@@ -152,7 +152,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
 
 
 @audio.router.post('/v1/audio/speech/transcription')
-async def speak_transcription(payload: dict = Body(...)):
+async def speak_transcription(request: Request, payload: dict = Body(...)):
     """Fork modification: speak a transcription with Higgs Audio v3, cloning each speaker.
 
     Body: {"model": STT model id, "audio_id": kept recording, "meta": {model_text,
@@ -211,6 +211,8 @@ async def speak_transcription(payload: dict = Body(...)):
             # stream instead of hitting a length limit or a client timeout.
             try:
                 async for event in pinned(synthesize_parts(stt_engine, tts_engine, recording, meta, **options)):
+                    if await request.is_disconnected():
+                        return  # the page was closed or reloaded: stop synthesising
                     if event[0] == 'progress':
                         line = {'type': 'progress', 'message': event[1]}
                     else:
