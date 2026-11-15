@@ -320,7 +320,7 @@ HIGGS_PAUSE = '<|prosody:pause|>'
 # Hesitation sounds Nemotron writes verbatim ("е-е", "ем", "мм", "uh"). Spoken by
 # a TTS model they sound like stumbling, so they are replaced with a pause.
 # Real words ("ну", "да", "а", "так") are never touched.
-FILLER = re.compile(r"(?<![\w'’-])(?:е+(?:-е+)*|е+м+|э+(?:-э+)*|э+м+|а+(?:-а+)+|а{2,}|м+|хм+|"
+FILLER = re.compile(r"(?<![\w'’-])(?:е+(?:-е+)*|е+-?м+|э+(?:-э+)*|э+-?м+|а+(?:-а+)+|а{2,}|м+|хм+|"
                     r"u+h+|u+m+|u+h+m+|e+r+m+|h+m+|m{2,})(?![\w'’-])", re.IGNORECASE)
 _FILLER_TAIL = re.compile(r'(?:\s*(?:,|…|\.{2,}|—|–|-))*\s*')
 _FILLER_LEAD = re.compile(r'(?:\s*(?:,|—|–))*\s*$')

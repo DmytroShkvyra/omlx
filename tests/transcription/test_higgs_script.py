@@ -39,6 +39,8 @@ class FillerTests(unittest.TestCase):
         self.assertEqual(self.speak('Я е-е думаю, що так.'), 'Я <|prosody:pause|> думаю, що так.')
         self.assertEqual(self.speak('А ми, е, ммм, прийшли.'), 'А ми, <|prosody:pause|> прийшли.')
         self.assertEqual(self.speak('Добре, uh, ok.'), 'Добре, <|prosody:pause|> ok.')
+        self.assertEqual(self.speak('Тож, я е-м створюю.'), 'Тож, я <|prosody:pause|> створюю.')
+        self.assertEqual(self.speak('Е-м. Ні, ні.'), 'Ні, ні.')
 
     def test_hesitation_at_a_sentence_edge_is_removed_without_a_stray_comma(self):
         self.assertEqual(self.speak('Е, ну, пост.'), 'Ну, пост.')

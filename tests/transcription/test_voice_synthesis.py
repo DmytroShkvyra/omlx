@@ -13,7 +13,8 @@ import soundfile as sf
 
 import omlx.transcription.microphone_diarization as mic
 from omlx.transcription import recordings
-from omlx.transcription.voice_synthesis import reference_spans, split_pieces, synthesize, synthesize_parts
+from omlx.transcription.voice_synthesis import (piece_score, reference_spans, split_pieces, synthesize,
+                                                synthesize_parts, tidy)
 from tests.transcription.test_microphone_diarization import ARTIFACTS, Engine, Socket, interval_previews
 
 
@@ -74,25 +75,34 @@ class RecordingsTests(unittest.TestCase):
 class FakeTTS:
     sample_rate = 24000
 
-    def __init__(self):
-        self.calls, self.references = [], []
+    def __init__(self, seconds=0.1, says=None):
+        self.calls, self.references, self.seconds = [], [], seconds
+        self.says = says or (lambda text, seed: text)  # what the generated audio "contains"
+        self.spoken = None
 
     def encode_reference_audio(self, path):
-        audio, _ = sf.read(path)
-        self.references.append(round(len(audio) / 16000, 2))
+        audio, rate = sf.read(path)
+        self.references.append(round(len(audio) / rate, 2))
         return f'codes-{len(self.references)}'
 
-    def generate(self, text, ref_audio_codes, ref_text, **kwargs):
-        self.calls.append((text, ref_audio_codes, ref_text))
-        yield types.SimpleNamespace(audio=np.ones(2400, dtype=np.float32) * 0.1)
+    def generate(self, text, ref_audio_codes=None, ref_text=None, references=None, seed=None, **kwargs):
+        if references is not None:
+            self.calls.append((text, [r['codes'] for r in references], [r['text'] for r in references]))
+        else:
+            self.calls.append((text, ref_audio_codes, ref_text))
+        self.spoken = self.says(text, seed)
+        yield types.SimpleNamespace(audio=np.ones(int(self.seconds * 24000), dtype=np.float32) * 0.1)
 
 
 class FakeSTT:
-    def __init__(self):
+    def __init__(self, tts=None):
         self._model = object()
-        self.heard = []
+        self.heard, self.checks, self.tts = [], [], tts
 
     async def transcribe(self, path, language=None, task=None, prompt=None):
+        if Path(path).name == 'check.wav':  # a synthesised piece being verified
+            self.checks.append(language)
+            return {'text': self.tts.spoken}
         self.heard.append((task, language))
         return {'text': f'зразок <ev:breath> {len(self.heard)}'}
 
@@ -106,7 +116,8 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
                     {'speaker': 1, 'text': 'Другий мовець.', 'spans': [],
                      'marks': [{'tag': '<ev:laughter>', 'kind': 'event', 'name': 'laughter', 'word': 1, 'char': 6}]},
                 ]}
-        stt, tts = FakeSTT(), FakeTTS()
+        tts = FakeTTS()
+        stt = FakeSTT(tts)
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
             recording = Path(folder) / 'r.wav'
             sf.write(recording, np.zeros(16000 * 10, dtype=np.float32), 16000)
@@ -116,6 +127,7 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info['parts'], 2)
         self.assertEqual(tts.references, [4.8, 4.8])
         self.assertEqual(stt.heard, [('asr', 'uk'), ('asr', 'uk')])
+        self.assertEqual(stt.checks, [None, None], 'every piece is verified with language detection')
         self.assertEqual(tts.calls[0], ('Перший мовець.', 'codes-1', 'зразок 1'))
         self.assertEqual(tts.calls[1], ('Другий <|sfx:laughter|>Ха-ха, мовець.', 'codes-2', 'зразок 2'))
 
@@ -123,7 +135,8 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
         probs = runs((60, [0]))
         sentence = 'Це досить довге речення для перевірки. '
         meta = {'diarize': False, 'model_text': '', 'annotations': [{'text': sentence * 300, 'marks': [], 'spans': []}]}
-        stt, tts = FakeSTT(), FakeTTS()
+        tts = FakeTTS()
+        stt = FakeSTT(tts)
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
             recording = Path(folder) / 'r.wav'
             sf.write(recording, np.zeros(16000 * 5, dtype=np.float32), 16000)
@@ -141,13 +154,67 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
         probs = runs((60, [0]))
         meta = {'diarize': False, 'model_text': 'Так.', 'annotations': [{'text': 'Так.', 'marks': [], 'spans': []}],
                 'translation_annotations': [{'text': 'Yes.', 'marks': [], 'spans': []}]}
-        stt, tts = FakeSTT(), FakeTTS()
+        tts = FakeTTS()
+        stt = FakeSTT(tts)
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
             recording = Path(folder) / 'r.wav'
             sf.write(recording, np.zeros(16000 * 5, dtype=np.float32), 16000)
             with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=probs):
                 await synthesize(stt, types.SimpleNamespace(_model=tts), recording, meta, use_translation=True)
                 self.assertEqual(tts.calls[0][0], 'Yes.')
+
+
+class ConsistencyTests(unittest.IsolatedAsyncioTestCase):
+    def test_score_rejects_the_wrong_language_and_garbled_pieces(self):
+        self.assertEqual(piece_score('<|emotion:enthusiasm|>Добрий день усім.', 'Добрий день, усім!'), 1.0)
+        self.assertEqual(piece_score('Добрий день усім.', 'Good afternoon everyone.'), 0.0)
+        self.assertLess(piece_score('Ми запустили три нові продукти.', 'Ми запустили.'), 0.6)
+        self.assertEqual(piece_score('<|sfx:laughter|>', ''), 1.0)
+
+    def test_tidy_trims_silence_and_evens_out_loudness(self):
+        rate = 24000
+        quiet = np.concatenate([np.zeros(rate), np.sin(np.arange(rate) / 5) * 0.05, np.zeros(rate)])
+        loud = np.concatenate([np.zeros(100), np.sin(np.arange(rate) / 5) * 0.5, np.zeros(rate // 2)])
+        a, b = tidy(quiet, rate), tidy(loud, rate)
+        self.assertLess(len(a), 1.2 * rate)
+        self.assertLess(len(b), 1.2 * rate)
+        self.assertAlmostEqual(float(np.sqrt(np.mean(a[2400:-3000] ** 2))),
+                               float(np.sqrt(np.mean(b[2400:-3000] ** 2))), places=2)
+
+    async def speak(self, tts, text):
+        stt = FakeSTT(tts)
+        meta = {'diarize': False, 'model_text': '', 'annotations': [{'text': text, 'marks': [], 'spans': []}]}
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * 5, dtype=np.float32), 16000)
+            with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))), \
+                    patch('omlx.transcription.voice_synthesis.MAX_PIECE_CHARS', 30), \
+                    patch('omlx.transcription.voice_synthesis.split_pieces',
+                          side_effect=lambda t: [p.strip() + '.' for p in t.split('.') if p.strip()]):
+                return [e for e in [x async for x in synthesize_parts(stt, types.SimpleNamespace(_model=tts),
+                                                                     recording, meta)] if e[0] == 'audio']
+
+    async def test_a_piece_spoken_in_english_is_regenerated(self):
+        tts = FakeTTS(says=lambda text, seed: 'Good afternoon everyone' if seed == 7 else text)
+        parts = await self.speak(tts, 'Добрий день усім.')
+        self.assertEqual(len(parts), 1)
+        self.assertEqual([call[0] for call in tts.calls], ['Добрий день усім.'] * 2)
+
+    async def test_the_first_good_piece_anchors_the_voice_for_the_rest(self):
+        tts = FakeTTS(seconds=3.0)
+        long = 'Перше довге речення має вісім слів чи навіть більше'
+        await self.speak(tts, f'{long}. Друге речення тут. Третє речення тут.')
+        self.assertEqual(tts.calls[0][1], 'codes-1')
+        self.assertEqual(tts.calls[1][1:], (['codes-1', 'codes-2'], ['зразок 1', long + '.']))
+        self.assertEqual(tts.calls[2][1], ['codes-1', 'codes-2'], 'a fixed anchor, not the previous piece')
+
+    async def test_a_short_opening_reply_waits_for_the_speakers_longer_piece(self):
+        tts = FakeTTS(seconds=3.0)
+        long = 'Ось друге речення, яке має вісім слів або більше'
+        parts = await self.speak(tts, f'Гаразд. {long}.')
+        self.assertEqual([call[0] for call in tts.calls], [long + '.', 'Гаразд.'])
+        self.assertEqual(tts.calls[1][1], ['codes-1', 'codes-2'], 'the short reply follows the anchor')
+        self.assertEqual(len(parts), 2, 'both pieces are still yielded, in order')
 
 
 class MicKeepsRecordingTests(unittest.IsolatedAsyncioTestCase):

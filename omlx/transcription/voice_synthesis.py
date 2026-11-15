@@ -15,12 +15,21 @@ Nemotron STT engine. Steps:
 3. Every turn is rendered with Higgs control tags (nonverbal.higgs_turn) and
    synthesised with its speaker's reference, sentence groups at a time. Parts
    are yielded as they are ready, so there is no length limit.
+4. Consistency: every piece is generated separately, so on its own the voice
+   wanders between pieces (pitch, accent) and sometimes falls back into the
+   reference's language. Each piece is therefore checked by Nemotron and
+   regenerated when it is not what was asked; the first good piece of each
+   speaker becomes a second, target-language reference for the rest (a fixed
+   anchor: chaining every piece to the previous one drifts); and silence and
+   loudness are evened out so pieces join with the same pauses and volume.
 """
 import asyncio
 import io
 import re
 import tempfile
 from pathlib import Path
+
+import logging
 
 import numpy as np
 
@@ -29,9 +38,16 @@ from .streaming_saa import speaker_mapping
 
 FRAME_SECONDS = 0.08
 REFERENCE_MIN_SECONDS, REFERENCE_MAX_SECONDS = 3.0, 10.0
-TURN_GAP_SECONDS = 0.35
+TURN_GAP_SECONDS = 0.45     # between turns (pieces are trimmed of their own silence)
+PIECE_GAP_SECONDS = 0.25    # between sentence groups of one turn
+TARGET_DB = -16.0           # speech loudness of every piece
+ANCHOR_MIN_SECONDS = 2.5
+ANCHOR_MIN_WORDS = 8        # short replies ("Гаразд.") are where the language slips most
+MAX_ATTEMPTS = 3
+GOOD_MATCH = 0.6            # word similarity at which a piece is accepted at once
 MAX_PIECE_CHARS = 350
 SAMPLE_RATE = 16000
+logger = logging.getLogger('omlx.transcription.speech')
 
 
 def speaker_activity(model, samples):
@@ -83,6 +99,55 @@ def reference_spans(probs, threshold=0.5):
             start = best[0] * FRAME_SECONDS
             spans[slot] = (start, start + min(length, REFERENCE_MAX_SECONDS))
     return spans
+
+
+def tidy(audio, sample_rate, target_db=TARGET_DB):
+    """Trim leading/trailing silence (keeping 50/100 ms) and set the speech loudness."""
+    audio = np.asarray(audio, dtype=np.float32)
+    hop = max(1, int(0.01 * sample_rate))
+    frames = len(audio) // hop
+    if frames == 0:
+        return audio
+    energy = np.sqrt(np.mean(audio[:frames * hop].reshape(frames, hop) ** 2, axis=1))
+    voiced = np.where(energy > 0.01)[0]
+    if not len(voiced):
+        return audio
+    start = max(0, voiced[0] * hop - int(0.05 * sample_rate))
+    end = min(len(audio), (voiced[-1] + 1) * hop + int(0.1 * sample_rate))
+    speech = np.repeat(energy > 0.01, hop)
+    rms = float(np.sqrt(np.mean(audio[:len(speech)][speech] ** 2)))
+    audio = audio[start:end]
+    peak = float(np.abs(audio).max())
+    if rms > 0 and peak > 0:
+        audio = audio * min(10 ** (target_db / 20) / rms, 0.97 / peak)
+    return audio.astype(np.float32)
+
+
+_TAG = re.compile(r'<\|[^|]*\|>')
+_WORDS = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+
+
+def spoken_words(text):
+    return [w.lower().replace('’', "'") for w in _WORDS.findall(_TAG.sub(' ', text or ''))]
+
+
+def _latin_share(words):
+    letters = ''.join(words)
+    return sum('a' <= c <= 'z' for c in letters) / len(letters) if letters else 0.0
+
+
+def piece_score(expected, heard):
+    """0..1: how well the heard words match the requested text; 0 for the wrong alphabet
+    (a Ukrainian piece spoken in English, the reference's language)."""
+    import difflib
+    want, got = spoken_words(expected), spoken_words(heard)
+    if not want:
+        return 1.0
+    if not got:
+        return 0.0
+    if abs(_latin_share(want) - _latin_share(got)) > 0.5:
+        return 0.0
+    return difflib.SequenceMatcher(None, want, got, autojunk=False).ratio()
 
 
 def split_pieces(text, limit=MAX_PIECE_CHARS):
@@ -164,22 +229,83 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
             codes = await loop.run_in_executor(executor, tts_model.encode_reference_audio, str(clip))
             references[slot] = (codes, strip_marks(heard.get('text') or '').strip() or None)
 
-    def render(text, codes, ref_text):
-        chunks = [np.asarray(result.audio, dtype=np.float32) for result in tts_model.generate(
-            text=text, ref_audio_codes=codes, ref_text=ref_text,
-            temperature=0.8, max_new_tokens=4096, seed=7)]
-        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        def render(text, refs, seed):
+            if len(refs) == 1:
+                stream = tts_model.generate(text=text, ref_audio_codes=refs[0][0], ref_text=refs[0][1],
+                                            temperature=0.8, max_new_tokens=4096, seed=seed)
+            else:
+                stream = tts_model.generate(text=text, references=[{'codes': c, 'text': t} for c, t in refs],
+                                            temperature=0.8, max_new_tokens=4096, seed=seed)
+            chunks = [np.asarray(result.audio, dtype=np.float32) for result in stream]
+            return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
-    sample_rate = tts_model.sample_rate
-    gap = np.zeros(int(TURN_GAP_SECONDS * sample_rate), dtype=np.float32)
-    pieces = [(item, piece) for item in script for piece in split_pieces(item['text'])]
-    for index, (item, piece) in enumerate(pieces):
-        yield ('progress', f'Озвучую частину {index + 1} з {len(pieces)} '
-                           f'({len(references)} голос(и) мовців)…')
-        codes, ref_text = references[item['slot']]
-        audio = await loop.run_in_executor(executor, render, piece, codes, ref_text)
-        last_of_turn = index + 1 == len(pieces) or pieces[index + 1][0] is not item
-        yield ('audio', np.concatenate([audio, gap]) if last_of_turn else audio, sample_rate)
+        sample_rate = tts_model.sample_rate
+        turn_gap = np.zeros(int(TURN_GAP_SECONDS * sample_rate), dtype=np.float32)
+        piece_gap = np.zeros(int(PIECE_GAP_SECONDS * sample_rate), dtype=np.float32)
+        pieces = [(item, piece) for item in script for piece in split_pieces(item['text'])]
+        anchors = {}  # slot -> (codes, text): the speaker's first good piece in the target language
+        ready = {}    # piece index -> audio synthesised ahead of its turn (an anchor candidate)
+        check = Path(folder) / 'check.wav'
+        retried = 0
+
+        async def speak(piece, slot):
+            # Up to MAX_ATTEMPTS seeds; each result is heard back by Nemotron and the
+            # best kept, so a piece that slid into another language is redone.
+            nonlocal retried
+            refs = [references[slot]] + ([anchors[slot]] if slot in anchors else [])
+            best, best_score = None, -1.0
+            for attempt in range(MAX_ATTEMPTS):
+                audio = tidy(await loop.run_in_executor(executor, render, piece, refs, 7 + 101 * attempt),
+                             sample_rate)
+                if not spoken_words(piece):
+                    return audio, 1.0
+                sf.write(str(check), audio, sample_rate)
+                heard = await stt_engine.transcribe(str(check), language=None, task='asr',
+                                                    prompt=ORIGINAL_LANGUAGE_PROMPT)
+                score = piece_score(piece, strip_marks(heard.get('text') or ''))
+                if score > best_score:
+                    best, best_score = audio, score
+                if score >= GOOD_MATCH:
+                    break
+                retried += 1
+            return best, best_score
+
+        def anchor_worthy(piece):
+            return (len(spoken_words(piece)) >= ANCHOR_MIN_WORDS and '<|sfx:' not in piece
+                    and '<|style:' not in piece)
+
+        async def remember(slot, piece, audio, score):
+            if slot not in anchors and score >= GOOD_MATCH and len(audio) >= ANCHOR_MIN_SECONDS * sample_rate:
+                sf.write(str(check), audio, sample_rate)
+                codes = await loop.run_in_executor(executor, tts_model.encode_reference_audio, str(check))
+                anchors[slot] = (codes, ' '.join(_TAG.sub(' ', piece).split()))
+
+        tried_anchor = set()
+        for index, (item, piece) in enumerate(pieces):
+            yield ('progress', f'Озвучую частину {index + 1} з {len(pieces)} '
+                               f'({len(references)} голос(и) мовців)…')
+            slot = item['slot']
+            if slot not in anchors and slot not in tried_anchor and not anchor_worthy(piece):
+                # A speaker who opens with a short reply: synthesise their first
+                # longer piece ahead of time, so the reply already has a
+                # target-language reference to follow.
+                tried_anchor.add(slot)
+                ahead = next((j for j in range(index + 1, len(pieces))
+                              if pieces[j][0]['slot'] == slot and anchor_worthy(pieces[j][1])), None)
+                if ahead is not None:
+                    audio, score = await speak(pieces[ahead][1], slot)
+                    ready[ahead] = audio
+                    await remember(slot, pieces[ahead][1], audio, score)
+            if index in ready:
+                audio = ready.pop(index)
+            else:
+                audio, score = await speak(piece, slot)
+                if anchor_worthy(piece):
+                    await remember(slot, piece, audio, score)
+            last_of_turn = index + 1 == len(pieces) or pieces[index + 1][0] is not item
+            yield ('audio', np.concatenate([audio, turn_gap if last_of_turn else piece_gap]), sample_rate)
+        if retried:
+            logger.info('Voice synthesis: %d regenerations for %d pieces after the check', retried, len(pieces))
 
 
 async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,

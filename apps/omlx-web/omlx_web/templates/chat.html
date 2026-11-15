@@ -1825,15 +1825,28 @@
                             </div>
                             <!-- Fork: spoken transcription (Higgs Audio v3). Right under the header that holds
                                  the button: a long transcript would push it out of sight at the bottom. -->
-                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || isSpeechBusy(msg) || speechError[msg.id])">
+                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || isSpeechBusy(msg) || speechError[msg.id] || speechPlayback[msg.id])">
                                 <div class="mb-2 flex flex-col gap-1 rounded-lg border border-line px-3 py-2">
-                                    <div x-show="isSpeechBusy(msg)" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
-                                        <span class="inline-block w-2 h-2 rounded-full animate-pulse" style="background:var(--accent, #4f8cff)"></span>
-                                        <span x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></span>
-                                        <button @click="stopSpeech(msg)" class="ml-auto px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Зупинити</button>
+                                    <div x-show="isSpeechBusy(msg) || speechPlayback[msg.id]" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
+                                        <span class="inline-block w-2 h-2 rounded-full" :class="speechPlayback[msg.id]?.state === 'paused' ? '' : 'animate-pulse'" style="background:var(--accent, #4f8cff)"></span>
+                                        <div class="flex flex-col min-w-0">
+                                            <span x-show="isSpeechBusy(msg)" x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></span>
+                                            <span x-show="speechPlayback[msg.id] && speechPlayback[msg.id].state !== 'waiting'">
+                                                <span x-text="'Відтворення ' + speechClock(speechPlayback[msg.id]?.position) + ' / ' + speechClock(speechPlayback[msg.id]?.total)"></span>
+                                                <span x-show="speechPlayback[msg.id]?.state === 'buffering'"> · чекаю на наступну частину…</span>
+                                                <span x-show="speechPlayback[msg.id]?.state === 'paused'"> · пауза</span>
+                                                <span x-show="speechPlayback[msg.id]?.state === 'blocked'" style="color:var(--text-danger)"> · браузер призупинив звук, натисніть «Продовжити»</span>
+                                            </span>
+                                        </div>
+                                        <div class="ml-auto flex items-center gap-1.5">
+                                            <button x-show="speechPlayback[msg.id] && ['paused', 'blocked'].includes(speechPlayback[msg.id].state)" @click="resumeSpeech(msg)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Продовжити</button>
+                                            <button x-show="speechPlayback[msg.id] && ['playing', 'buffering'].includes(speechPlayback[msg.id].state)" @click="pauseSpeech(msg)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Пауза</button>
+                                            <button @click="stopSpeech(msg)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Зупинити</button>
+                                        </div>
                                     </div>
                                     <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
-                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" class="w-full"></audio>
+                                    <!-- Playing the full recording ends the live playback, so the two never overlap. -->
+                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" @play="stopSpeech(msg)" class="w-full"></audio>
                                 </div>
                             </template>
                             <!-- Thinking bubble (collapsed by default) -->
@@ -3139,7 +3152,7 @@
             // Fork: Nemotron non-speech/style marks, each option remembered.
             soundsUpload: false,     // ask for [сміх]/[кашель]… on every request
             // Fork: spoken transcriptions, per message id (not persisted: blob URLs).
-            speechAudio: {}, speechBusy: {}, speechError: {}, speechProgress: {},
+            speechAudio: {}, speechBusy: {}, speechError: {}, speechProgress: {}, speechPlayback: {},
             stylesUpload: false,     // ask for and show speaking-style marks
             rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
             fillerPauses: true,      // speak hesitations ("е-е") as pauses
@@ -6699,15 +6712,21 @@
 
     async speakTranscription(msg) {
         const meta = msg?._transcriptionMeta;
-        if (!meta?.audio_id || this.speechBusy[msg.id]) return;
+        if (!meta?.audio_id || this.isSpeechBusy(msg)) return;
+        this.stopSpeech(msg);  // an earlier playback of this message
         const set = (field, value) => { this[field] = { ...this[field], [msg.id]: value }; };
         set('speechBusy', true); set('speechError', ''); set('speechProgress', 'Готую зразки голосів мовців…');
         // Created inside the click: Safari only allows audio started by a user gesture.
         let player = null;
         try { player = new (window.AudioContext || window.webkitAudioContext)(); player.resume?.(); } catch (e) { }
         const controller = new AbortController();
-        this._speechSessions = { ...(this._speechSessions || {}), [msg.id]: { controller, player } };
-        let nextStart = 0;
+        // The session (context, scheduled sources) stays referenced until the last
+        // queued part has played, not just until synthesis ends: an unreferenced
+        // context can be collected mid-playback, which silently cut long
+        // translations off right after the server finished.
+        const session = { controller, player, sources: [], start: null, end: 0, finished: false,
+                          holding: false, userPaused: false, timer: null, shown: '' };
+        this._speechSessions = { ...(this._speechSessions || {}), [msg.id]: session };
         const play = (int16, rate) => {
             if (!player || player.state === 'closed') return;
             const buffer = player.createBuffer(1, int16.length, rate);
@@ -6715,10 +6734,17 @@
             for (let i = 0; i < int16.length; i++) channel[i] = int16[i] / 32768;
             const source = player.createBufferSource();
             source.buffer = buffer; source.connect(player.destination);
-            nextStart = Math.max(nextStart, player.currentTime + 0.05);
-            source.start(nextStart);
-            nextStart += buffer.duration;
+            if (session.start === null) session.start = session.end = player.currentTime + 0.1;
+            // Parts follow each other exactly; while synthesis lags behind, the
+            // context is held (suspended), so its clock waits instead of leaving
+            // a gap in the middle of a sentence.
+            const at = Math.max(session.end, player.currentTime + 0.02);
+            source.start(at);
+            session.end = at + buffer.duration;
+            session.sources.push(source);
+            this._speechTick(msg);
         };
+        if (player) session.timer = setInterval(() => this._speechTick(msg), 250);
         try {
             const response = await fetch('/v1/audio/speech/transcription', {
                 method: 'POST', signal: controller.signal,
@@ -6772,10 +6798,86 @@
             }
         } finally {
             set('speechBusy', false); set('speechProgress', '');
+            session.finished = true;
+            this._speechTick(msg);  // ends the session now if nothing is left to play
+        }
+    },
+
+    _speechTick(msg) {
+        // Playback bookkeeping, 4 times a second: hold the clock while synthesis
+        // lags, resume when enough is buffered, notice when the browser pauses
+        // the audio itself, and end the session after the last part.
+        const session = this._speechSessions?.[msg.id];
+        if (!session) return;
+        const player = session.player;
+        const ahead = session.end - (player ? player.currentTime : 0);
+        if (!player || player.state === 'closed' || (session.finished && (session.start === null || ahead <= 0.05))) {
+            this._endSpeechPlayback(msg);
+            return;
+        }
+        let state = 'playing';
+        if (session.userPaused) state = 'paused';
+        else if (session.start === null) state = 'waiting';
+        else if (player.state === 'running' && !session.finished && ahead < 0.3) {
+            session.holding = true;
+            player.suspend?.();
+            state = 'buffering';
+        } else if (player.state !== 'running') {
+            if (session.holding && !session.finished && ahead < 3) state = 'buffering';
+            else {
+                // Enough is queued (or the browser paused us): carry on.
+                const wasHolding = session.holding;
+                session.holding = false;
+                player.resume?.()?.catch?.(() => { });
+                state = wasHolding ? 'playing' : 'blocked';
+            }
+        }
+        const position = Math.max(0, Math.min(player.currentTime, session.end) - (session.start ?? 0));
+        const total = Math.max(0, session.end - (session.start ?? 0));
+        const shown = state + Math.floor(position) + ':' + Math.floor(total);
+        if (shown !== session.shown) {
+            session.shown = shown;
+            this.speechPlayback = { ...this.speechPlayback, [msg.id]: { state, position, total } };
+        }
+    },
+
+    _endSpeechPlayback(msg) {
+        const session = this._speechSessions?.[msg.id];
+        if (session) {
+            clearInterval(session.timer);
+            try { session.player?.close(); } catch (e) { }
+            session.sources = [];
             const sessions = { ...(this._speechSessions || {}) };
             delete sessions[msg.id];
             this._speechSessions = sessions;
         }
+        if (this.speechPlayback?.[msg.id]) {
+            const playback = { ...this.speechPlayback };
+            delete playback[msg.id];
+            this.speechPlayback = playback;
+        }
+    },
+
+    pauseSpeech(msg) {
+        const session = this._speechSessions?.[msg.id];
+        if (!session?.player) return;
+        session.userPaused = true;
+        session.player.suspend?.();
+        this._speechTick(msg);
+    },
+
+    resumeSpeech(msg) {
+        const session = this._speechSessions?.[msg.id];
+        if (!session?.player) return;
+        session.userPaused = false;
+        session.holding = false;
+        session.player.resume?.();  // inside a click, so the browser allows it
+        this._speechTick(msg);
+    },
+
+    speechClock(seconds) {
+        const s = Math.max(0, Math.floor(seconds || 0));
+        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     },
 
     isSpeechBusy(msg) {
@@ -6787,9 +6889,10 @@
     stopSpeech(msg) {
         const session = this._speechSessions?.[msg.id];
         if (!session) return;
-        session.controller.abort();  // the server stops synthesising when the client goes away
-        try { session.player?.close(); } catch (e) { }
+        session.controller?.abort();  // the server stops synthesising when the client goes away
+        this._endSpeechPlayback(msg);
     },
+
 
     _wavBlob(parts, rate) {
         const samples = parts.reduce((total, part) => total + part.length, 0);
