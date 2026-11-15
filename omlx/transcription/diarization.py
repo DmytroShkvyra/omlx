@@ -13,7 +13,9 @@ from pathlib import Path
 import re
 import tempfile
 
-from .nonverbal import PARTIAL_TAG, TAG, render as render_nonverbal, request_prompt, strip as strip_nonverbal
+from .nonverbal import (PARTIAL_TAG, TAG, annotate, insert_marks, merge as merge_marks,
+                        render as render_nonverbal, request_prompt, strip as strip_nonverbal)
+from .nonverbal import WORD as MARK_WORD
 
 _TAG_AT_END = re.compile(TAG.pattern + '$')
 
@@ -109,7 +111,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
                                diarize=True, translate=False, target_language='Ukrainian',
                                translation_model=None, translation_context='', visual=None, video_path=None,
                                speaker_session=None, sounds=False, styles=False, raw_tags=False,
-                               nonverbal=False):
+                               nonverbal=False, mark_donor=None):
     from omlx.api import audio_routes as audio
     raw = []
     # sounds/styles ask the model for event/style tokens (styles are also
@@ -214,6 +216,13 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
         if diarize and spoken.strip() and (not SPEAKER.search(spoken)
                                            or spoken[:SPEAKER.search(spoken).start()].strip()):
             raise RuntimeError('Nemotron не повернув повну розмітку мовців. Повторіть діаризацію.')
+        # mark_donor: an earlier decode of (part of) the same audio. Its marks
+        # are kept where this decode dropped them (see nonverbal.merge).
+        if mark_donor:
+            text = merge_marks(text, mark_donor)
+        model_text = text.strip()  # original language, speaker and event/style tokens
+        annotations = annotate(model_text, diarize)
+        translation_annotations = None
         text = render_nonverbal(text, styles, raw_tags)
         source_text = readable_text(text) if diarize else text.strip()
         source_segments = speaker_segments(text) if diarize else []
@@ -253,7 +262,24 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
                 options['turn_contexts'] = [visual.context_for_interval(t.get('start'), t.get('end')) for t in timing_turns]
                 if not diarize:
                     turns = timing_turns
+            # The translator gets clean text; marks are put back afterwards at
+            # proportional positions, so they can neither be translated nor lost.
+            aligned = len(turns) == len(annotations)
+            if aligned:
+                turns = [{**turn, 'text': note['text']} for turn, note in zip(turns, annotations)]
             translated = await translate_turns(turns, target_language, **options)
+            if aligned:
+                marked = [insert_marks(turn['text'], note['marks'], len(MARK_WORD.findall(note['text'])))
+                          for turn, note in zip(translated, annotations)]
+                translation_annotations = []
+                for turn, raw_turn in zip(translated, marked):
+                    note = annotate(raw_turn, False)
+                    note = note[0] if note else {'text': '', 'marks': [], 'spans': []}
+                    for mark in note['marks']:
+                        mark['approximate'] = True
+                    translation_annotations.append({**({'speaker': turn['speaker']} if 'speaker' in turn else {}), **note})
+                translated = [{**turn, 'text': render_nonverbal(raw_turn, styles, raw_tags)}
+                              for turn, raw_turn in zip(translated, marked)]
             if diarize:
                 segments = translated
                 text = ''.join(f"<spk:{turn['speaker']}>{turn['text']}" for turn in translated)
@@ -273,6 +299,11 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             'type': 'transcript.text.done',
             'text': final_text,
             'raw_text': text,
+            # TTS metadata: original-language model output with every speaker and
+            # event/style token, and per-turn clean text with mark positions.
+            'model_text': model_text,
+            'annotations': annotations,
+            **({'translation_annotations': translation_annotations} if translation_annotations is not None else {}),
             'segments': segments,
             'task': 'translate' if translate else task,
             'source_task': task,

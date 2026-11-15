@@ -37,6 +37,7 @@ import time
 import wave
 
 from .diarization import DEFAULT_MAX_TOKENS, transcription_events
+from .nonverbal import annotate, split_raw
 from .streaming_saa import StreamingSpeakerSession
 from .speech_boundary import SpeechBoundary
 
@@ -107,6 +108,10 @@ def confirmed_split(previous, current, require_end=True):
         trailing = re.match(r'[^\w*\[\n' + _CODE + ']*', gap)  # keep commas/punctuation with the word
         return new[j][2] + trailing.end()
     return new[j][2] + match.end()
+
+
+def join_raw(*parts):
+    return ' '.join(part.strip() for part in parts if part and part.strip())
 
 
 def split_turn(text, index):
@@ -299,7 +304,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
     # across incremental previews. Visual sessions keep whole-recording passes.
     speaker_session = StreamingSpeakerSession() if diarize and visual is None else None
 
-    async def decode(start, size, prefix, report_seconds, session=None, stream_partials=True):
+    async def decode(start, size, prefix, report_seconds, session=None, stream_partials=True, donor=None):
         """One model pass over audio bytes [start, size); partials include prefix."""
         snapshot = asyncio.create_task(asyncio.to_thread(recording.snapshot, size, start))
         try:
@@ -313,6 +318,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                                       translation_model=translation_model, translation_context=translation_context,
                                       **({'visual': visual} if visual is not None else {}),
                                       **({'speaker_session': session} if session is not None else {}),
+                                      **({'mark_donor': donor} if donor else {}),
                                       **{k: v for k, v in marks.items() if v})
         text = ''
         sent_at = 0
@@ -356,6 +362,10 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
         # confirmed on it: re-translations of a growing window differ too much
         # to align, so comparing translations never confirmed a boundary.
         pending_source = ''
+        # Raw model text (speaker + event/style tokens) of the committed audio and
+        # of the pending window. Marks survive re-decodes by being merged from
+        # the earlier decode (mark_donor), and feed the final pass and TTS metadata.
+        committed_model, pending_model = '', ''
         speaker_checkpoint = None  # streaming speaker state for decodes starting at committed_size
         last_size = 0  # scheduling: audio covered by the latest preview
         full_size = -1  # audio covered by the latest whole-recording pass
@@ -378,12 +388,18 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                 await websocket.send_json({'type': 'status', 'detail': status_detail(),
                     'trigger': 'stop', 'audio_seconds': size / BYTES_PER_SECOND})
                 if size - committed_size >= MIN_DECODE_BYTES:
-                    tail = await decode(committed_size, size, committed_text, size / BYTES_PER_SECOND)
-                    committed_text = appended(committed_text, tail['text'])
-                committed_size = size
+                    tail = await decode(committed_size, size, committed_text, size / BYTES_PER_SECOND,
+                                        donor=pending_model)
+                    committed_text = appended(committed_text, tail['text'] if tail['text'].strip() else pending_text)
+                    committed_model = join_raw(committed_model, tail.get('model_text') or pending_model)
+                elif pending_text:
+                    committed_text = appended(committed_text, pending_text)
+                    committed_model = join_raw(committed_model, pending_model)
+                committed_size, pending_text, pending_model = size, '', ''
                 if recording.size != size:
                     continue  # more audio arrived before Stop was processed
                 await websocket.send_json({'type': 'transcript.done', 'text': committed_text,
+                    'model_text': committed_model, 'annotations': annotate(committed_model, False),
                     'segments': [], 'provisional': False,
                     'source_text': committed_text, 'source_segments': [],
                     'diarize': diarize, 'translate': translate, 'target_language': None,
@@ -407,8 +423,10 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                 # While re-decoding an unfinished sentence keep showing it
                 # instead of letting a restarted decode shrink the preview.
                 chunk = await decode(committed_size, end, committed_text, end / BYTES_PER_SECOND,
-                                     session=speaker_session, stream_partials=not pending_text)
+                                     session=speaker_session, stream_partials=not pending_text,
+                                     donor=pending_model)
                 text = chunk['text']
+                model_text = chunk.get('model_text') or ''
                 source = (chunk.get('source_text') or text) if translate else text
                 split = confirmed_split(pending_source, source) if pending_source else None
                 if split is None and pending_source and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND:
@@ -417,7 +435,8 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                 if not text.strip() or (split is None and end - committed_size >= MAX_PENDING_SECONDS * BYTES_PER_SECOND):
                     # An empty re-decode must not drop the text shown so far.
                     committed_text = appended(committed_text, text if text.strip() else pending_text)
-                    committed_size, pending_text, pending_source = end, '', ''
+                    committed_model = join_raw(committed_model, model_text if text.strip() else pending_model)
+                    committed_size, pending_text, pending_source, pending_model = end, '', '', ''
                     speaker_checkpoint = None
                 elif split is not None:
                     if translate:
@@ -429,6 +448,8 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                         done_text, pending_text = split_turn(text, split)
                         pending_source = pending_text
                     committed_text = appended(committed_text, done_text)
+                    done_model, pending_model = split_raw(model_text, len(_words(source[:split])))
+                    committed_model = join_raw(committed_model, done_model)
                     committed_size, pending_end = pending_end, end
                     if speaker_session is not None:
                         # Speaker state already includes audio up to end (a few seconds
@@ -439,6 +460,7 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                         speaker_checkpoint = speaker_session.checkpoint()
                 else:
                     pending_text, pending_source, pending_end = text, source, end
+                    pending_model = model_text
                 last_size = end
                 await websocket.send_json({'type': 'transcript.partial',
                     'text': appended(committed_text, pending_text) if pending_text else committed_text,
@@ -450,7 +472,11 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                         boundary.snapshot_started(size)
                     await websocket.send_json({'type': 'status', 'detail': status_detail(),
                         'trigger': 'stop' if stopping else due, 'audio_seconds': size / BYTES_PER_SECOND})
-                    result = await decode(0, size, '', size / BYTES_PER_SECOND)
+                    # Marks the live previews (or the previous visual pass) found are
+                    # kept where the whole-recording decode drops them.
+                    donor = join_raw(committed_model, pending_model) if incremental else (
+                        (result or {}).get('model_text'))
+                    result = await decode(0, size, '', size / BYTES_PER_SECOND, donor=donor)
                     last_size = full_size = size
                     if visual is not None:
                         last_visual_version = result.get('visual', {}).get('processed_version', -1)
@@ -460,6 +486,8 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
                         'segments': result.get('segments', []), 'provisional': False,
                         'source_text': result.get('source_text', ''),
                         'source_segments': result.get('source_segments', []),
+                        **{k: result[k] for k in ('model_text', 'annotations', 'translation_annotations')
+                           if k in result},
                         'diarize': diarize, 'translate': translate,
                         'target_language': target_language if translate else None,
                         'translation_model': translation_model if translate else None,

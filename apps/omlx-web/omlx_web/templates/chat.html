@@ -1762,6 +1762,13 @@
                                                 <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
                                                 {{ t('chat.copy_markdown') }}
                                             </button>
+                                            <button x-show="msg._transcriptionMeta" @click="downloadTranscriptionMeta(msg); contextOpen = false"
+                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
+                                                style="color: var(--text-primary);"
+                                                title="Текст мовців зі звуками й манерою мовлення та їх позиціями — для синтезу мовлення (TTS)">
+                                                <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                                                Розмітка для TTS (JSON)
+                                            </button>
                                             <div class="my-1 border-t" style="border-color: var(--border-normal);"></div>
                                             <button @click="regenerateMessage(index, { creative: true }); contextOpen = false"
                                                 class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
@@ -6645,6 +6652,32 @@
             (_match, label) => '**' + this.displaySpeakerLabel(label) + ':**');
     },
 
+    transcriptionMeta(data) {
+        // Fork: speaker, event and style metadata kept for TTS (see nonverbal.annotate).
+        if (!data || typeof data.model_text !== 'string' || !Array.isArray(data.annotations)) return null;
+        return {
+            format: 'omlx-nemotron-marks/1',
+            model_text: data.model_text,
+            annotations: data.annotations,
+            translation_annotations: Array.isArray(data.translation_annotations) ? data.translation_annotations : null,
+            target_language: data.target_language || null,
+            diarize: !!data.diarize,
+        };
+    },
+
+    downloadTranscriptionMeta(msg) {
+        if (!msg?._transcriptionMeta) return;
+        const blob = new Blob([JSON.stringify(msg._transcriptionMeta, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'transcription-marks-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+
     renderSpeakerTurns(segments, labels) {
         const clock = seconds => {
             let ms = Math.round(seconds * 1000);
@@ -6819,6 +6852,7 @@
         let finalText = null;
         let finalVisual = null;
         let finalSegments = null;
+        let finalMeta = null;
         try {
             const response = await fetch(forkRoute ? '/v1/audio/transcriptions/diarize' : '/v1/audio/transcriptions', {
                 method: 'POST',
@@ -6877,6 +6911,7 @@
                     } else if (data.type === 'transcript.text.done') {
                         finalText = data.text ?? stream.streamingContent;
                         finalSegments = data.segments || null;
+                        finalMeta = this.transcriptionMeta(data);
                     }
                 }
             }
@@ -6888,7 +6923,7 @@
                 role: 'assistant',
                 content: finalText ?? stream.streamingContent,
                 model: requestModel,
-                _transcription: true, _visual: finalVisual, _transcriptionSegments: finalSegments,
+                _transcription: true, _visual: finalVisual, _transcriptionSegments: finalSegments, _transcriptionMeta: finalMeta,
                 _perfVisible: false,
             });
             this.saveCurrentChat(chatId, chatSession.messages, chatSession.model, chatSession.systemPrompt);
@@ -6902,7 +6937,7 @@
                         role: 'assistant',
                         content: stream.streamingContent,
                         model: requestModel,
-                        _transcription: true, _visual: finalVisual, _transcriptionSegments: finalSegments,
+                        _transcription: true, _visual: finalVisual, _transcriptionSegments: finalSegments, _transcriptionMeta: finalMeta,
                         _perfVisible: false,
                     });
                     this.saveCurrentChat(chatId, chatSession.messages, chatSession.model, chatSession.systemPrompt);
@@ -7181,6 +7216,7 @@
                 }
                 if (data.visual) { session.visual = data.visual; this.acceptVisualResult?.(data.visual); }
                 session.transcriptionSegments = data.segments || null;
+                session.transcriptionMeta = this.transcriptionMeta(data);
                 session.committed = data.text ?? session.committed;
                 session.partial = '';
                 this._finalizeMicTranscription(session, stream, chatSession);
@@ -7465,6 +7501,7 @@
                 content: text,
                 model: session.requestModel,
                 _transcription: true, _visual: session.visual || null, _transcriptionSegments: session.transcriptionSegments || null,
+                _transcriptionMeta: session.transcriptionMeta || null,
                 _perfVisible: false,
             });
             this.saveCurrentChat(session.chatId, chatSession.messages,

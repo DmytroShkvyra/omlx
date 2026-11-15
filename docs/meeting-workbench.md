@@ -31,6 +31,15 @@ This fork of [jundot/omlx](https://github.com/jundot/omlx) starts from tag
   as emitted (as inline code) instead of the Ukrainian marks. Speaker tags are
   always shown as speaker headings. Nemotron uploads always use the fork
   endpoint so the marks are rendered there too.
+- Event/style marks are kept when audio is decoded again (a live preview
+  re-decoded with new audio, or the final whole-recording pass): marks of the
+  earlier decode are merged in by word alignment where the new decode dropped
+  them. Translation receives clean text and the marks are put back at
+  proportional positions. Every result carries TTS metadata: model_text (the
+  original-language model output with speaker and event/style tokens) and
+  per-turn annotations (clean text, mark kind/name/label and word/char
+  positions, style spans); translations add approximate
+  translation_annotations. The message menu offers "Розмітка для TTS (JSON)".
 - Live microphone previews (without video context) are scheduled at pauses
   whose length adapts to the speaker (a high percentile of recent pauses,
   0.35-1.2 s) and whose loudness threshold follows the room's noise floor;

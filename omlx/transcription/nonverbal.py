@@ -98,3 +98,186 @@ def render(text, styles=False, raw=False):
 def strip(text):
     """Remove every event/style token (for validation and speaker voting)."""
     return re.sub(r' {2,}', ' ', TAG.sub(' ', text))
+
+
+
+# ---------------------------------------------------------------------------
+# Structured marks for TTS and for keeping marks across re-decodes
+# ---------------------------------------------------------------------------
+# Fork modification (#keep-marks): the model emits event/style tokens
+# spontaneously, so a second decode of the same audio (a live preview decoded
+# again, or the final whole-recording pass) often drops marks the first one
+# had. merge() carries them over by word alignment, and annotate() turns the
+# raw model text into per-turn metadata (clean text + mark positions) that a
+# TTS front end can use to reproduce laughter, breaths or speaking style.
+
+SPEAKER_TAG = re.compile(r'<spk:([0-7])>')
+WORD = re.compile(r"[\w'’-]+")
+_ANY_TAG = re.compile(r'<spk:[0-7]>|' + TAG.pattern)
+KINDS = {'ev': 'event', 'sty:stt': 'style_start', 'sty:end': 'style_end'}
+
+
+def _scan(text):
+    """Words and marks in order: [('w', word, start, end) | ('m', tag, start, end)]."""
+    items, last = [], 0
+    for match in _ANY_TAG.finditer(text + '<spk:0>'):
+        for word in WORD.finditer(text, last, min(match.start(), len(text))):
+            items.append(('w', word[0].lower(), word.start(), word.end()))
+        if match.start() < len(text) and not match[0].startswith('<spk:'):
+            items.append(('m', match[0], match.start(), match.end()))
+        last = match.end()
+    return items
+
+
+def _marks_by_word(items, text=''):
+    """[(word_index, tag, after_punct)]: a mark precedes word word_index (== word
+    count: at the end); after_punct is True when punctuation separates it from
+    the previous word ("завтра. <ev:throat_cough>")."""
+    out, count, prev_end = [], 0, None
+    for kind, value, start, end in items:
+        if kind == 'w':
+            count += 1
+            prev_end = end
+        else:
+            gap = text[prev_end:start] if prev_end is not None else ''
+            out.append((count, value, bool(re.search(r'[^\s]', gap))))
+    return out
+
+
+def merge(base, donor):
+    """Add marks the donor decode has and base lacks, at the aligned word positions.
+
+    Both are raw model texts of overlapping audio. A donor mark is kept only
+    if its neighbouring word is aligned in base and base has no identical mark
+    within one word of that position."""
+    if not donor or not TAG.search(donor):
+        return base
+    b_items, d_items = _scan(base), _scan(donor)
+    b_words = [i for i in b_items if i[0] == 'w']
+    d_words = [i[1] for i in d_items if i[0] == 'w']
+    if not b_words or not d_words:
+        return base
+    import difflib
+    matcher = difflib.SequenceMatcher(a=d_words, b=[w[1] for w in b_words], autojunk=False)
+    mapping = {}
+    for block in matcher.get_matching_blocks():
+        for k in range(block.size):
+            mapping[block.a + k] = block.b + k
+    existing = {}
+    for index, tag, _ in _marks_by_word(b_items, base):
+        existing.setdefault(tag, []).append(index)
+    inserts = []
+    for index, tag, after_punct in _marks_by_word(d_items, donor):
+        starts_span = tag.startswith('<sty:stt:')
+        if index in mapping and (starts_span or index == 0 or index - 1 not in mapping):
+            # Before the word it precedes (a style span starts at its first word).
+            target = mapping[index]
+            position, piece = b_words[target][2], tag + ' '
+        elif index > 0 and index - 1 in mapping:
+            # Right after the word it followed ("Так <ev:laughter>," / "завтра. <ev:throat_cough>").
+            target = mapping[index - 1] + 1
+            position = b_words[target - 1][3]
+            if after_punct:
+                position += len(re.match(r'[^\w\s<]*', base[position:])[0])
+            piece = ' ' + tag
+        else:
+            continue
+        if any(abs(target - j) <= 1 for j in existing.get(tag, ())):
+            continue
+        existing.setdefault(tag, []).append(target)
+        inserts.append((position, piece))
+    for position, piece in sorted(inserts, key=lambda item: item[0], reverse=True):
+        base = base[:position] + piece + base[position:]
+    return base
+
+
+def annotate_turn(raw, approximate=False):
+    """{'text': clean text, 'marks': [...], 'spans': [...]} for one turn of raw model text."""
+    clean, marks, words = [], [], 0
+    last = 0
+    for match in TAG.finditer(raw):
+        clean.append(raw[last:match.start()])
+        last = match.end()
+        prefix = re.sub(r'\s+', ' ', ''.join(clean)).lstrip()
+        kind, name = match[1], match[2]
+        mark = {'tag': match[0], 'kind': KINDS[kind], 'name': name,
+                'label': EVENTS.get(name) if kind == 'ev' else STYLES.get(name),
+                'word': len(WORD.findall(prefix)), 'char': len(prefix.rstrip()) if prefix.endswith(' ') else len(prefix)}
+        if approximate:
+            mark['approximate'] = True
+        marks.append(mark)
+    clean.append(raw[last:])
+    text = re.sub(r'\s+', ' ', ''.join(clean)).strip()
+    text = re.sub(r' (?=[,.!?;:])', '', text)
+    total = len(WORD.findall(text))
+    for mark in marks:
+        mark['word'] = min(mark['word'], total)
+        mark['char'] = min(mark['char'], len(text))
+    spans, open_spans = [], {}
+    for mark in marks:
+        if mark['kind'] == 'style_start':
+            open_spans[mark['name']] = mark['word']
+        elif mark['kind'] == 'style_end' and mark['name'] in open_spans:
+            spans.append({'style': mark['name'], 'label': STYLES.get(mark['name']),
+                          'start_word': open_spans.pop(mark['name']), 'end_word': mark['word']})
+    for name, start in open_spans.items():  # unclosed span runs to the end of the turn
+        spans.append({'style': name, 'label': STYLES.get(name), 'start_word': start, 'end_word': total})
+    return {'text': text, 'marks': marks, 'spans': spans}
+
+
+def annotate(raw, diarize):
+    """Per-turn annotations of raw model text (speaker tags split turns when diarize)."""
+    if diarize:
+        found = list(SPEAKER_TAG.finditer(raw))
+        turns = [(int(m[1]), raw[m.end():found[i + 1].start() if i + 1 < len(found) else len(raw)])
+                 for i, m in enumerate(found)]
+    else:
+        turns = [(None, raw)] if raw.strip() else []
+    out = []
+    for speaker, body in turns:
+        item = annotate_turn(body)
+        if speaker is not None:
+            item = {'speaker': speaker, **item}
+        out.append(item)
+    return out
+
+
+def insert_marks(text, marks, source_words):
+    """Raw text: clean (translated) text with the marks at proportional word positions."""
+    if not marks:
+        return text
+    words = list(WORD.finditer(text))
+    inserts = []
+    for mark in marks:
+        # Round down: a mark that followed a word stays after its counterpart.
+        index = int(mark['word'] / max(1, source_words) * len(words)) if source_words else 0
+        index = min(len(words), max(0, index))
+        if index < len(words):
+            inserts.append((words[index].start(), mark['tag'] + ' '))
+        else:
+            inserts.append((len(text.rstrip()), ' ' + mark['tag']))
+    for position, piece in sorted(inserts, key=lambda item: item[0], reverse=True):
+        text = text[:position] + piece + text[position:]
+    return text
+
+
+def split_raw(raw, words):
+    """Split raw model text after its words-th word (and the punctuation after it).
+
+    A remainder continuing a speaker turn keeps that speaker tag."""
+    count, cut = 0, None
+    for item in _scan(raw):
+        if item[0] == 'w':
+            count += 1
+            if count == words:
+                cut = item[3]
+                break
+    if cut is None:
+        return raw, ''
+    tail = re.match(r'[^\w<]*', raw[cut:])
+    cut += len(tail[0].rstrip())
+    head, rest = raw[:cut], raw[cut:].strip()
+    speakers = SPEAKER_TAG.findall(head)
+    if speakers and rest and not rest.startswith('<spk:'):
+        rest = f'<spk:{speakers[-1]}> ' + rest
+    return head.rstrip(), rest

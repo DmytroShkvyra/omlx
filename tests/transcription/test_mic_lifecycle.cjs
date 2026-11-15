@@ -4,7 +4,8 @@ const vm = require('node:vm');
 const page = require('node:fs').readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/templates/chat.html'),'utf8');
 const a=page.indexOf('    async startMicTranscription()'),b=page.indexOf('    formatRecordingTime(secs)',a);
 const m=page.indexOf('    markOptions()'),n=page.indexOf('    async loadTranslationModels()',m);
-const methods=Function('return ({'+page.slice(a,b)+page.slice(m,n)+'})')();
+const tm=page.indexOf('    transcriptionMeta(data)'),tn=page.indexOf('    renderSpeakerTurns(segments, labels)',tm);
+const methods=Function('return ({'+page.slice(a,b)+page.slice(m,n)+page.slice(tm,tn)+'})')();
 // Use the actual shipped Alpine runtime. Plain-object mocks missed this bug.
 const alpineSource = fs.readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/static/js/alpine.min.js'), 'utf8');
 const sandbox = {window:{Element:class{}}, document:{addEventListener(){},createElement(){return{};}},
@@ -208,7 +209,11 @@ function fixture({hangingModule=false,diarize=false,translate=false,visual=false
  assert.deepEqual([marksStart.sounds,marksStart.styles,marksStart.raw_tags],[true,false,true]);
  assert.equal(marksStart.diarize,true);
  await f.app.stopMicTranscription();
- await f.event({type:'transcript.done',text:'Так [сміх]'});f.assertStopped();
+ await f.event({type:'transcript.done',text:'Так [сміх]',audio_bytes:f.app.micSession.sentMicBytes||0,
+   model_text:'<spk:0> Так <ev:laughter>',annotations:[{speaker:0,text:'Так',marks:[{tag:'<ev:laughter>',word:1}],spans:[]}]});
+ f.assertStopped();
+ const meta=f.app.chats.chat.messages.at(-1)._transcriptionMeta;
+ assert.equal(meta.model_text,'<spk:0> Так <ev:laughter>');assert.equal(meta.annotations[0].marks[0].tag,'<ev:laughter>');
  f=fixture({diarize:true});await f.start();
  const plainStart=JSON.parse(f.ws.sent[0]);
  assert.deepEqual([plainStart.sounds,plainStart.styles,plainStart.raw_tags],[false,false,false]);

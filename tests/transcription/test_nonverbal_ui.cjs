@@ -19,7 +19,8 @@ async function send(app){
     let request;
     global.fetch=async(url,options)=>{
         request={url,form:options.body};
-        return new Response('data: '+JSON.stringify({type:'transcript.text.done',text:'Так [сміх]'})+'\n\n');
+        return new Response('data: '+JSON.stringify({type:'transcript.text.done',text:'Так [сміх]',
+            model_text:'Так <ev:laughter>',annotations:[{text:'Так',marks:[{tag:'<ev:laughter>',word:1}],spans:[]}]})+'\n\n');
     };
     const file=new File(['fixture'],'test.wav',{type:'audio/wav'});
     app.uploadAudio={file,filename:file.name,size:file.size};
@@ -42,6 +43,9 @@ const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
     assert.deepEqual(flags(request.form),['false','true','true']);
     assert.equal(request.form.has('nonverbal'),false);
     assert.equal(restored.chats.test.messages.at(-1).content,'Так [сміх]');
+    const meta=restored.chats.test.messages.at(-1)._transcriptionMeta;
+    assert.equal(meta.format,'omlx-nemotron-marks/1');assert.equal(meta.model_text,'Так <ev:laughter>');
+    assert(page.includes('downloadTranscriptionMeta(msg)'));
     restored.soundsUpload=true;restored.stylesUpload=false;restored.rawTagsUpload=false;
     request=await send(restored);assert.deepEqual(flags(request.form),['true','false','false']);
     // Other models keep the standard OpenAI endpoint and never send the flags.
