@@ -1727,7 +1727,7 @@
                                         <i data-lucide="activity" class="w-4 h-4"></i>
                                     </button>
                                     <button x-show="msg._transcriptionMeta?.audio_id" @click="speakTranscription(msg)"
-                                        :disabled="speechBusy[msg.id]"
+                                        :disabled="isSpeechBusy(msg)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
                                         title="Озвучити клонованими голосами мовців, зі звуками й емоціями (Higgs Audio v3)">
                                         <i data-lucide="volume-2" class="w-4 h-4"></i>
@@ -1825,9 +1825,9 @@
                             </div>
                             <!-- Fork: spoken transcription (Higgs Audio v3). Right under the header that holds
                                  the button: a long transcript would push it out of sight at the bottom. -->
-                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || speechBusy[msg.id] || speechError[msg.id])">
+                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || isSpeechBusy(msg) || speechError[msg.id])">
                                 <div class="mb-2 flex flex-col gap-1 rounded-lg border border-line px-3 py-2">
-                                    <div x-show="speechBusy[msg.id]" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
+                                    <div x-show="isSpeechBusy(msg)" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
                                         <span class="inline-block w-2 h-2 rounded-full animate-pulse" style="background:var(--accent, #4f8cff)"></span>
                                         <span x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></span>
                                         <button @click="stopSpeech(msg)" class="ml-auto px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Зупинити</button>
@@ -6767,6 +6767,12 @@
             delete sessions[msg.id];
             this._speechSessions = sessions;
         }
+    },
+
+    isSpeechBusy(msg) {
+        // A method, not speechBusy[msg.id] in the template: that binding left the
+        // button disabled from the first render in Safari/Chromium, so clicks did nothing.
+        return !!(msg && this.speechBusy && this.speechBusy[msg.id] === true);
     },
 
     stopSpeech(msg) {

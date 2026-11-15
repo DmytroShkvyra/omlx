@@ -76,6 +76,8 @@ const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
     await restored.speakTranscription(msg);
     assert.match(restored.speechError[msg.id],/Запис вже видалено/);
     assert(page.includes('speakTranscription(msg)'));
+    // The button binds a method: speechBusy[msg.id] in the template kept it disabled in real browsers.
+    assert(page.includes(':disabled="isSpeechBusy(msg)"'));assert.equal(restored.isSpeechBusy(msg),false);
     restored.soundsUpload=true;restored.stylesUpload=false;restored.rawTagsUpload=false;
     request=await send(restored);assert.deepEqual(flags(request.form),['true','false','false']);
     // Other models keep the standard OpenAI endpoint and never send the flags.
