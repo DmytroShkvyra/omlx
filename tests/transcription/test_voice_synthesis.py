@@ -72,6 +72,9 @@ class RecordingsTests(unittest.TestCase):
             self.assertEqual(len(list(Path(folder).glob('*.wav'))), 2)
 
 
+WORDS = lambda text: 0.4 * len(text.split())  # a believable speaking rate
+
+
 class FakeTTS:
     sample_rate = 24000
 
@@ -91,7 +94,8 @@ class FakeTTS:
         else:
             self.calls.append((text, ref_audio_codes, ref_text))
         self.spoken = self.says(text, seed)
-        yield types.SimpleNamespace(audio=np.ones(int(self.seconds * 24000), dtype=np.float32) * 0.1)
+        seconds = self.seconds(text) if callable(self.seconds) else self.seconds
+        yield types.SimpleNamespace(audio=np.ones(int(seconds * 24000), dtype=np.float32) * 0.1)
 
 
 class FakeSTT:
@@ -201,7 +205,7 @@ class ConsistencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[0] for call in tts.calls], ['Добрий день усім.'] * 2)
 
     async def test_the_first_good_piece_anchors_the_voice_for_the_rest(self):
-        tts = FakeTTS(seconds=3.0)
+        tts = FakeTTS(seconds=WORDS)
         long = 'Перше довге речення має вісім слів чи навіть більше'
         await self.speak(tts, f'{long}. Друге речення тут. Третє речення тут.')
         self.assertEqual(tts.calls[0][1], 'codes-1')
@@ -209,7 +213,7 @@ class ConsistencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tts.calls[2][1], ['codes-1', 'codes-2'], 'a fixed anchor, not the previous piece')
 
     async def test_a_short_opening_reply_waits_for_the_speakers_longer_piece(self):
-        tts = FakeTTS(seconds=3.0)
+        tts = FakeTTS(seconds=WORDS)
         long = 'Ось друге речення, яке має вісім слів або більше'
         parts = await self.speak(tts, f'Гаразд. {long}.')
         self.assertEqual([call[0] for call in tts.calls], [long + '.', 'Гаразд.'])
@@ -219,18 +223,25 @@ class ConsistencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_reply_the_anchor_starts_with_is_tried_without_it_first(self):
         # With the anchor "Гаразд. Тобто …" Higgs read the whole anchor again for "Гаразд.".
-        tts = FakeTTS(seconds=3.0)
+        tts = FakeTTS(seconds=WORDS)
         long = 'Гаразд, тобто класів має бути, насправді це один клас'
         await self.speak(tts, f'{long}. Гаразд.')
-        self.assertEqual(tts.calls[1], ('Гаразд.', 'codes-1', 'зразок 1'))
+        self.assertEqual(tts.calls[1][1], ['codes-2', 'codes-1'], 'the anchor goes before the original reference')
 
     async def test_when_the_anchor_keeps_failing_the_last_try_goes_without_it(self):
         long = 'Перше довге речення має вісім слів чи навіть більше'
-        tts = FakeTTS(seconds=3.0, says=lambda text, seed: text if text.startswith('Перше') or seed == 209
+        tts = FakeTTS(seconds=WORDS, says=lambda text, seed: text if text.startswith('Перше') or seed == 209
                       else 'Thank you')
         await self.speak(tts, f'{long}. Ні, дякую.')
         self.assertEqual([call[1] for call in tts.calls[1:]],
                          [['codes-1', 'codes-2'], ['codes-1', 'codes-2'], 'codes-1'])
+
+    def test_judge_short_replies_by_alphabet_and_length_only(self):
+        from omlx.transcription.voice_synthesis import judge
+        self.assertEqual(judge('Гаразд.', 'Хараст.', 0.9), 1.0)
+        self.assertEqual(judge('Гаразд.', 'That is.', 0.9), 0.0)
+        self.assertEqual(judge('Гаразд.', 'Гаразд.', 23.0), -1.0, 'a run-on is never preferred')
+        self.assertEqual(judge('Ні, ні, ні, тож JSON, який ми встановимо', 'Ні, ні, ні, тож JSON, який ми встановимо', 4.0), 1.0)
 
     def test_frame_budget_bounds_short_replies(self):
         self.assertLess(frame_budget('Гаразд.'), 25 * 5)

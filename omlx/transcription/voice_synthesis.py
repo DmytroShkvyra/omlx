@@ -159,6 +159,29 @@ def piece_score(expected, heard):
     return difflib.SequenceMatcher(None, want, got, autojunk=False).ratio()
 
 
+def plausible_seconds(piece):
+    """Longest believable duration: longer means the model read something else
+    (typically the reference text) instead of, or on top of, the piece."""
+    return 1.5 + 0.7 * len(re.findall(r'\w+', _TAG.sub(' ', piece)))
+
+
+def judge(piece, heard, seconds):
+    """Score of one synthesised piece from what Nemotron heard in it (0..1, -1 for a
+    run-on). A reply of one or two words is too short for a reliable transcript
+    ("Гаразд" comes back as "Хараст"), so there only the alphabet and the length
+    are checked."""
+    if seconds > plausible_seconds(piece):
+        return -1.0
+    want, got = spoken_words(piece), spoken_words(heard)
+    if len(want) <= 2:
+        if not got:
+            return 0.5
+        if abs(_latin_share(want) - _latin_share(got)) > 0.5 or len(got) > len(want) + 2:
+            return 0.0
+        return 1.0
+    return piece_score(piece, heard)
+
+
 def split_pieces(text, limit=MAX_PIECE_CHARS):
     """Sentence groups of at most limit characters (control tags travel with their sentence)."""
     sentences = re.findall(r'[^.!?…]+(?:[.!?…]+|$)\s*', text) or [text]
@@ -264,15 +287,17 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
             plain = [references[slot]]
             plans = [plain] * MAX_ATTEMPTS
             if slot in anchors:
+                # The target-language anchor right before the text keeps the language
+                # (short replies came out right 5 of 5 times with it, 0-3 without).
                 anchored = plain + [anchors[slot]]
-                # The last try goes without the anchor: with it, a short reply that
-                # the anchor text starts with ("Гаразд." vs "Гаразд. Тобто…") can be
-                # read as the whole anchor sentence again.
-                plans = [anchored] * (MAX_ATTEMPTS - 1) + [plain]
+                plans = [anchored, anchored, plain]
                 wanted, anchor_words = spoken_words(piece), spoken_words(anchors[slot][1])
-                if wanted and anchor_words[:len(wanted)] == wanted:
-                    plans = [plain] * (MAX_ATTEMPTS - 1) + [anchored]
-            best, best_score = None, -1.0
+                if wanted and anchor_words[:1] == wanted[:1]:
+                    # A piece that opens like the anchor ("Гаразд." vs "Гаразд. Тобто…")
+                    # can be read as the whole anchor again: the anchor goes first
+                    # then, so the text directly follows the original reference.
+                    plans = [[anchors[slot]] + plain, plain, anchored]
+            best, best_score = None, -2.0
             for attempt, refs in enumerate(plans):
                 audio = tidy(await loop.run_in_executor(executor, render, piece, refs, 7 + 101 * attempt),
                              sample_rate)
@@ -281,7 +306,7 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
                 sf.write(str(check), audio, sample_rate)
                 heard = await stt_engine.transcribe(str(check), language=None, task='asr',
                                                     prompt=ORIGINAL_LANGUAGE_PROMPT)
-                score = piece_score(piece, strip_marks(heard.get('text') or ''))
+                score = judge(piece, strip_marks(heard.get('text') or ''), len(audio) / sample_rate)
                 if score > best_score:
                     best, best_score = audio, score
                 if score >= GOOD_MATCH:
