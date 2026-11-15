@@ -13,7 +13,8 @@ Nemotron STT engine. Steps:
    (3-10 s) becomes the voice reference; Nemotron transcribes it, because a
    reference transcript materially improves cloning.
 3. Every turn is rendered with Higgs control tags (nonverbal.higgs_turn) and
-   synthesised with its speaker's reference, sentence groups at a time.
+   synthesised with its speaker's reference, sentence groups at a time. Parts
+   are yielded as they are ready, so there is no length limit.
 """
 import asyncio
 import io
@@ -29,7 +30,6 @@ from .streaming_saa import speaker_mapping
 FRAME_SECONDS = 0.08
 REFERENCE_MIN_SECONDS, REFERENCE_MAX_SECONDS = 3.0, 10.0
 TURN_GAP_SECONDS = 0.35
-MAX_SCRIPT_CHARS = 8000
 MAX_PIECE_CHARS = 350
 SAMPLE_RATE = 16000
 
@@ -106,8 +106,12 @@ def to_wav_bytes(audio, sample_rate):
     return buffer.getvalue()
 
 
-async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None):
-    """WAV bytes of the transcription spoken with cloned voices."""
+async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None):
+    """Yield ('progress', message) and ('audio', float32 array, sample_rate) events.
+
+    There is no length limit: the script is synthesised piece by piece and
+    every piece is yielded as soon as it is ready, so long transcriptions
+    stream instead of being rejected."""
     import soundfile as sf
     from omlx.engine_core import get_mlx_executor
     from .diarization import ORIGINAL_LANGUAGE_PROMPT
@@ -119,10 +123,9 @@ async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=Fa
         turns = annotations
     script = [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn)} for turn in turns
               if (turn.get('text') or '').strip()]
+    script = [item for item in script if item['text'].strip()]
     if not script:
         raise ValueError('Немає тексту для озвучення.')
-    if sum(len(item['text']) for item in script) > MAX_SCRIPT_CHARS:
-        raise ValueError(f'Текст задовгий для озвучення (понад {MAX_SCRIPT_CHARS} символів).')
     samples, rate = sf.read(str(recording), dtype='float32')
     if samples.ndim > 1:
         samples = samples.mean(axis=1)
@@ -132,6 +135,7 @@ async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=Fa
     loop = asyncio.get_running_loop()
     executor = get_mlx_executor()
     stt_model, tts_model = stt_engine._model, tts_engine._model
+    yield ('progress', 'Визначаю мовців і шукаю зразки їхніх голосів…')
     probs = await loop.run_in_executor(executor, speaker_activity, stt_model, samples)
     spans = reference_spans(probs)
     if not spans:
@@ -147,8 +151,8 @@ async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=Fa
         for item in script:
             slot = mapping.get(item['speaker'], fallback)
             slot = slot if slot in spans else fallback
+            item['slot'] = slot
             if slot in references:
-                item['slot'] = slot
                 continue
             start, end = spans[slot]
             clip = Path(folder) / f'speaker-{slot}.wav'
@@ -157,7 +161,6 @@ async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=Fa
                                                 prompt=ORIGINAL_LANGUAGE_PROMPT)
             codes = await loop.run_in_executor(executor, tts_model.encode_reference_audio, str(clip))
             references[slot] = (codes, strip_marks(heard.get('text') or '').strip() or None)
-            item['slot'] = slot
 
     def render(text, codes, ref_text):
         chunks = [np.asarray(result.audio, dtype=np.float32) for result in tts_model.generate(
@@ -167,12 +170,23 @@ async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=Fa
 
     sample_rate = tts_model.sample_rate
     gap = np.zeros(int(TURN_GAP_SECONDS * sample_rate), dtype=np.float32)
-    audio = []
-    for item in script:
+    pieces = [(item, piece) for item in script for piece in split_pieces(item['text'])]
+    for index, (item, piece) in enumerate(pieces):
+        yield ('progress', f'Озвучую частину {index + 1} з {len(pieces)} '
+                           f'({len(references)} голос(и) мовців)…')
         codes, ref_text = references[item['slot']]
-        for piece in split_pieces(item['text']):
-            audio.append(await loop.run_in_executor(executor, render, piece, codes, ref_text))
-        audio.append(gap)
-    return to_wav_bytes(np.concatenate(audio), sample_rate), {
-        'turns': len(script), 'speakers': sorted({item['slot'] for item in script}),
-        'seconds': round(sum(len(a) for a in audio) / sample_rate, 1)}
+        audio = await loop.run_in_executor(executor, render, piece, codes, ref_text)
+        last_of_turn = index + 1 == len(pieces) or pieces[index + 1][0] is not item
+        yield ('audio', np.concatenate([audio, gap]) if last_of_turn else audio, sample_rate)
+
+
+async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None):
+    """WAV bytes of the whole transcription (non-streaming callers)."""
+    audio, sample_rate, turns = [], 24000, 0
+    async for event in synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation, language):
+        if event[0] == 'audio':
+            audio.append(event[1])
+            sample_rate = event[2]
+    joined = np.concatenate(audio) if audio else np.zeros(0, dtype=np.float32)
+    return to_wav_bytes(joined, sample_rate), {
+        'seconds': round(len(joined) / sample_rate, 1), 'parts': len(audio)}

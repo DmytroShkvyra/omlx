@@ -1620,15 +1620,6 @@
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg._transcription ? formatTranscriptionHeadings(msg.content) : msg.content)"></div>
-                            <!-- Fork: transcription spoken again with cloned voices (Higgs Audio v3). -->
-                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || speechBusy[msg.id] || speechError[msg.id])">
-                                <div class="mt-2 flex flex-col gap-1">
-                                    <div x-show="speechBusy[msg.id]" class="text-xs" style="color:var(--text-tertiary)">
-                                        Озвучую клонованими голосами мовців… Це займає приблизно стільки ж часу, скільки триває мовлення.</div>
-                                    <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
-                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" class="w-full"></audio>
-                                </div>
-                            </template>
                         </div>
 
                         <!-- Built-in web tool activity card (search sources / fetched page).
@@ -1856,6 +1847,15 @@
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg._transcription ? formatTranscriptionHeadings(msg.content) : msg.content)"></div>
+                            <!-- Fork: transcription spoken again with cloned voices (Higgs Audio v3). -->
+                            <template x-if="msg._transcriptionMeta && (speechAudio[msg.id] || speechBusy[msg.id] || speechError[msg.id])">
+                                <div class="mt-2 flex flex-col gap-1">
+                                    <div x-show="speechBusy[msg.id]" class="text-xs" style="color:var(--text-tertiary)"
+                                        x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></div>
+                                    <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
+                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" class="w-full"></audio>
+                                </div>
+                            </template>
                         </div>
                     </div>
                 </template>
@@ -3130,7 +3130,7 @@
             // Fork: Nemotron non-speech/style marks, each option remembered.
             soundsUpload: false,     // ask for [сміх]/[кашель]… on every request
             // Fork: spoken transcriptions, per message id (not persisted: blob URLs).
-            speechAudio: {}, speechBusy: {}, speechError: {},
+            speechAudio: {}, speechBusy: {}, speechError: {}, speechProgress: {},
             stylesUpload: false,     // ask for and show speaking-style marks
             rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
             targetLanguage: 'Ukrainian',
@@ -6688,14 +6688,14 @@
     async speakTranscription(msg) {
         const meta = msg?._transcriptionMeta;
         if (!meta?.audio_id || this.speechBusy[msg.id]) return;
-        this.speechBusy = { ...this.speechBusy, [msg.id]: true };
-        this.speechError = { ...this.speechError, [msg.id]: '' };
+        const set = (field, value) => { this[field] = { ...this[field], [msg.id]: value }; };
+        set('speechBusy', true); set('speechError', ''); set('speechProgress', 'Готую зразки голосів мовців…');
         try {
             const response = await fetch('/v1/audio/speech/transcription', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.getApiKey() },
                 // The displayed text is spoken: the translation when there is one.
-                body: JSON.stringify({ model: meta.stt_model, audio_id: meta.audio_id, meta,
+                body: JSON.stringify({ model: meta.stt_model, audio_id: meta.audio_id, meta, stream: true,
                     use_translation: Array.isArray(meta.translation_annotations), language: meta.language }),
             });
             if (!response.ok) {
@@ -6703,14 +6703,51 @@
                 try { detail = (await response.json()).detail; } catch (e) { }
                 throw new Error((typeof detail === 'string' && detail) || ('HTTP ' + response.status));
             }
-            const blob = await response.blob();
+            // One JSON object per line: progress, audio parts (base64 PCM16), done or error.
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            const parts = [];
+            let buffer = '', rate = 24000, finished = false;
+            const handle = (line) => {
+                if (!line.trim()) return;
+                const event = JSON.parse(line);
+                if (event.type === 'progress') set('speechProgress', event.message);
+                else if (event.type === 'audio') {
+                    rate = event.sample_rate || rate;
+                    const bytes = Uint8Array.from(atob(event.pcm16), c => c.charCodeAt(0));
+                    parts.push(new Int16Array(bytes.buffer));
+                } else if (event.type === 'error') throw new Error(event.detail);
+                else if (event.type === 'done') finished = true;
+            };
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() || '';
+                lines.forEach(handle);
+            }
+            handle(buffer);
+            if (!finished) throw new Error('з’єднання обірвалося до завершення озвучення');
+            const blob = this._wavBlob(parts, rate);
             if (this.speechAudio[msg.id]) URL.revokeObjectURL(this.speechAudio[msg.id]);
-            this.speechAudio = { ...this.speechAudio, [msg.id]: URL.createObjectURL(blob) };
+            set('speechAudio', URL.createObjectURL(blob));
         } catch (e) {
-            this.speechError = { ...this.speechError, [msg.id]: 'Не вдалося озвучити: ' + (e.message || e) };
+            set('speechError', 'Не вдалося озвучити: ' + (e.message || e));
         } finally {
-            this.speechBusy = { ...this.speechBusy, [msg.id]: false };
+            set('speechBusy', false); set('speechProgress', '');
         }
+    },
+
+    _wavBlob(parts, rate) {
+        const samples = parts.reduce((total, part) => total + part.length, 0);
+        const view = new DataView(new ArrayBuffer(44));
+        const text = (offset, value) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+        text(0, 'RIFF'); view.setUint32(4, 36 + samples * 2, true); text(8, 'WAVE'); text(12, 'fmt ');
+        view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+        view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, samples * 2, true);
+        return new Blob([view.buffer, ...parts.map(part => part.buffer)], { type: 'audio/wav' });
     },
 
     downloadTranscriptionMeta(msg) {

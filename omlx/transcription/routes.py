@@ -188,19 +188,53 @@ async def speak_transcription(payload: dict = Body(...)):
     if not isinstance(tts_engine, TTSEngine) or not hasattr(tts_engine._model, 'encode_reference_audio'):
         raise HTTPException(400, detail='Обрана модель не підтримує клонування голосу Higgs Audio v3.')
     # Pin both engines: the pool must not evict either between the steps.
-    pins = [(engine, engine._begin_activity('speaking', detail='Voice synthesis of a transcription'))
-            for engine in (stt_engine, tts_engine)]
-    stt_engine.begin_diarize_session()
+    async def pinned(events):
+        pins = [(engine, engine._begin_activity('speaking', detail='Voice synthesis of a transcription'))
+                for engine in (stt_engine, tts_engine)]
+        stt_engine.begin_diarize_session()
+        try:
+            async for event in events:
+                yield event
+        finally:
+            stt_engine.end_diarize_session()
+            for engine, activity in pins:
+                await engine._finish_activity(activity)
+
+    options = dict(use_translation=bool(payload.get('use_translation')), language=payload.get('language') or None)
+    if payload.get('stream'):
+        import base64
+        import numpy as np
+        from .voice_synthesis import synthesize_parts
+
+        async def ndjson():
+            # Progress and audio parts as soon as they exist: long transcriptions
+            # stream instead of hitting a length limit or a client timeout.
+            try:
+                async for event in pinned(synthesize_parts(stt_engine, tts_engine, recording, meta, **options)):
+                    if event[0] == 'progress':
+                        line = {'type': 'progress', 'message': event[1]}
+                    else:
+                        pcm = (np.clip(event[1], -1, 1) * 32767).astype('<i2').tobytes()
+                        line = {'type': 'audio', 'sample_rate': event[2],
+                                'pcm16': base64.b64encode(pcm).decode('ascii')}
+                    yield json.dumps(line, ensure_ascii=False) + '\n'
+                yield json.dumps({'type': 'done'}) + '\n'
+            except Exception as exc:  # the HTTP status is already sent
+                yield json.dumps({'type': 'error', 'detail': str(exc)[:500]}, ensure_ascii=False) + '\n'
+
+        return StreamingResponse(ndjson(), media_type='application/x-ndjson',
+                                 headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-cache'})
+
+    async def collect():
+        result = await synthesize(stt_engine, tts_engine, recording, meta, **options)
+        yield result
+
     try:
-        wav, info = await synthesize(stt_engine, tts_engine, recording, meta,
-                                     use_translation=bool(payload.get('use_translation')),
-                                     language=payload.get('language') or None)
+        wav, info = None, None
+        async for wav, info in pinned(collect()):
+            pass
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
-    finally:
-        stt_engine.end_diarize_session()
-        for engine, activity in pins:
-            await engine._finish_activity(activity)
     return Response(content=wav, media_type='audio/wav', headers={
-        'X-Speech-Turns': str(info['turns']), 'X-Speech-Seconds': str(info['seconds']),
+        'X-Speech-Parts': str(info['parts']), 'X-Speech-Seconds': str(info['seconds']),
         'Cache-Control': 'no-store'})

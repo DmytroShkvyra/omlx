@@ -8,7 +8,7 @@ global.localStorage={getItem:key=>storage.get(key),setItem:(key,value)=>storage.
 global.window={t:x=>x};
 const make=(model='Nemotron-3.5-Transcribe-30B-A4B-MLX')=>({...methods,currentModel:model,
     currentChatId:'test',diarizeUpload:false,translateUpload:false,
-    soundsUpload:false,stylesUpload:false,rawTagsUpload:false,targetLanguage:'Ukrainian',speechAudio:{},speechBusy:{},speechError:{},
+    soundsUpload:false,stylesUpload:false,rawTagsUpload:false,targetLanguage:'Ukrainian',speechAudio:{},speechBusy:{},speechError:{},speechProgress:{},
     translationModel:'',translationContext:'',recognitionLanguage:'uk',
     streams:{test:{}},chats:{test:{messages:[]}},micActive:()=>false,
     resolveGatewayModelId:x=>x,getChatSession(){return this.chats.test;},getStreamSession(){return this.streams.test;},
@@ -51,13 +51,23 @@ const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
     assert.equal(meta.language,'uk');
     // Speaking posts the kept recording id and metadata, then exposes a playable URL.
     const msg=restored.chats.test.messages.at(-1);let speech;
-    global.URL.createObjectURL=()=>'blob:speech';
+    const pcm=Buffer.from(new Int16Array([1,2,3,4]).buffer).toString('base64');
     global.fetch=async(url,options)=>{speech={url,body:JSON.parse(options.body)};
-        return new Response(new Blob(['RIFF']),{status:200,headers:{'Content-Type':'audio/wav'}});};
+        const lines=[{type:'progress',message:'Озвучую частину 1 з 2'},{type:'audio',sample_rate:24000,pcm16:pcm},
+            {type:'audio',sample_rate:24000,pcm16:pcm},{type:'done'}].map(x=>JSON.stringify(x)).join('\n')+'\n';
+        return new Response(lines,{status:200,headers:{'Content-Type':'application/x-ndjson'}});};
+    let made;global.URL.createObjectURL=blob=>{made=blob;return 'blob:speech';};
     await restored.speakTranscription(msg);
-    assert.equal(speech.url,'/v1/audio/speech/transcription');
+    assert.equal(speech.url,'/v1/audio/speech/transcription');assert.equal(speech.body.stream,true);
     assert.equal(speech.body.audio_id,'a'.repeat(32));assert.equal(speech.body.use_translation,false);
     assert.equal(restored.speechAudio[msg.id],'blob:speech');assert.equal(restored.speechBusy[msg.id],false);
+    assert.equal(made.size,44+16,'both parts are joined into one WAV');
+    global.fetch=async()=>new Response(JSON.stringify({type:'error',detail:'збій моделі'})+'\n',{status:200});
+    await restored.speakTranscription(msg);
+    assert.match(restored.speechError[msg.id],/збій моделі/);
+    // The status/player block must live in the assistant message, next to the button.
+    const assistant=page.indexOf('<!-- Assistant Message -->');
+    assert(page.indexOf('<!-- Fork: transcription spoken again')>assistant);
     global.fetch=async()=>new Response(JSON.stringify({detail:'Запис вже видалено'}),{status:410});
     await restored.speakTranscription(msg);
     assert.match(restored.speechError[msg.id],/Запис вже видалено/);

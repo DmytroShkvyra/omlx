@@ -13,7 +13,7 @@ import soundfile as sf
 
 import omlx.transcription.microphone_diarization as mic
 from omlx.transcription import recordings
-from omlx.transcription.voice_synthesis import reference_spans, split_pieces, synthesize
+from omlx.transcription.voice_synthesis import reference_spans, split_pieces, synthesize, synthesize_parts
 from tests.transcription.test_microphone_diarization import ARTIFACTS, Engine, Socket, interval_previews
 
 
@@ -113,13 +113,31 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
             with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=probs):
                 wav, info = await synthesize(stt, types.SimpleNamespace(_model=tts), recording, meta, language='uk')
         self.assertEqual(wav[:4], b'RIFF')
-        self.assertEqual(info['speakers'], [0, 1])
+        self.assertEqual(info['parts'], 2)
         self.assertEqual(tts.references, [4.8, 4.8])
         self.assertEqual(stt.heard, [('asr', 'uk'), ('asr', 'uk')])
         self.assertEqual(tts.calls[0], ('Перший мовець.', 'codes-1', 'зразок 1'))
         self.assertEqual(tts.calls[1], ('Другий <|sfx:laughter|>Ха-ха, мовець.', 'codes-2', 'зразок 2'))
 
-    async def test_translation_is_spoken_when_requested_and_limits_apply(self):
+    async def test_long_scripts_stream_part_by_part_with_progress(self):
+        probs = runs((60, [0]))
+        sentence = 'Це досить довге речення для перевірки. '
+        meta = {'diarize': False, 'model_text': '', 'annotations': [{'text': sentence * 300, 'marks': [], 'spans': []}]}
+        stt, tts = FakeSTT(), FakeTTS()
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * 5, dtype=np.float32), 16000)
+            events = []
+            with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=probs):
+                async for event in synthesize_parts(stt, types.SimpleNamespace(_model=tts), recording, meta):
+                    events.append(event[0] if event[0] == 'audio' else event[1])
+        audio_parts = events.count('audio')
+        self.assertGreater(audio_parts, 20, '12 000 characters must be split, not rejected')
+        self.assertEqual(len(tts.calls), audio_parts)
+        self.assertTrue(all(len(call[0]) <= 350 for call in tts.calls))
+        self.assertIn(f'Озвучую частину {audio_parts} з {audio_parts}', ' '.join(e for e in events if e != 'audio'))
+
+    async def test_translation_is_spoken_when_requested(self):
         probs = runs((60, [0]))
         meta = {'diarize': False, 'model_text': 'Так.', 'annotations': [{'text': 'Так.', 'marks': [], 'spans': []}],
                 'translation_annotations': [{'text': 'Yes.', 'marks': [], 'spans': []}]}
@@ -130,9 +148,6 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
             with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=probs):
                 await synthesize(stt, types.SimpleNamespace(_model=tts), recording, meta, use_translation=True)
                 self.assertEqual(tts.calls[0][0], 'Yes.')
-                long = {**meta, 'annotations': [{'text': 'а' * 9000, 'marks': [], 'spans': []}]}
-                with self.assertRaisesRegex(ValueError, 'задовгий'):
-                    await synthesize(stt, types.SimpleNamespace(_model=tts), recording, long)
 
 
 class MicKeepsRecordingTests(unittest.IsolatedAsyncioTestCase):
