@@ -297,6 +297,9 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
                     # can be read as the whole anchor again: the anchor goes first
                     # then, so the text directly follows the original reference.
                     plans = [[anchors[slot]] + plain, plain, anchored]
+            if len(spoken_words(piece)) <= 2:
+                # One-word replies slip most often and cost about a second each.
+                plans = plans * 2
             best, best_score = None, -2.0
             for attempt, refs in enumerate(plans):
                 audio = tidy(await loop.run_in_executor(executor, render, piece, refs, 7 + 101 * attempt),
