@@ -79,6 +79,8 @@ first.then(async()=>{
     await app2.openDub(msg2,'video',false);
     assert.equal(headers.Authorization,'Bearer k'); assert.deepEqual(app2.dubPreview.m2,{kind:'video',url:'blob:dub'});
     assert(page.includes('@click="dubTranscription(msg)"'));
+    assert(page.includes('this.dubAuto && translate && isVideo'),'a translated video is dubbed right after its transcript');
+    assert(page.includes('x-model="dubAuto"'));
     console.log('PASS: dubbing request, result kept with the message, files fetched with the API key');
 }).catch(error=>{console.error(error);process.exitCode=1;});
 

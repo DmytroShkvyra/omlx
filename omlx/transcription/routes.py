@@ -260,7 +260,9 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
 
         async def dub_lines():
             try:
-                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta, **options)):
+                model_for_fit = str(meta.get('translation_model') or payload.get('translation_model') or '')[:512]
+                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta,
+                                                    translation_model=model_for_fit or None, **options)):
                     if await request.is_disconnected():
                         return
                     if event[0] == 'progress':

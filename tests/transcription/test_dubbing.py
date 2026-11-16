@@ -140,6 +140,68 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
                          [('А. Б.', 0, 2), ('В.', 2.1, 3), ('Г.', 5, 6)])
 
 
+class FakeLLM:
+    """httpx.AsyncClient stand-in for the translation model: answers with a fixed short text."""
+    requests = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aclose(self):
+        pass
+
+    async def post(self, url, json):
+        FakeLLM.requests.append(json)
+        body = __import__('json').loads(json['messages'][1]['content'])
+        answer = 'Коротко.' if body['max_characters'] < 30 else 'Трохи коротший переклад тут.'
+        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
+            'choices': [{'finish_reason': 'stop', 'message': {'content': answer}}]})
+
+
+class FitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_translation_too_long_for_its_slot_is_shortened_before_synthesis(self):
+        source = 'So we test. Then we stop.'
+        long = 'Отже, ми дуже ретельно все перевіряємо разом з усією командою, як і домовлялися.'
+        meta = {'diarize': False, 'model_text': source, 'annotations': annotate(source, False),
+                'translation_annotations': [{'text': long + ' Потім зупиняємось.', 'marks': [], 'spans': []}],
+                'target_language': 'Ukrainian'}
+        timing = types.SimpleNamespace(_model=types.SimpleNamespace(generate=lambda path, **kw: tokens(
+            (' so', 1.0, 1.2), (' we', 1.2, 1.4), (' test.', 1.4, 1.9), (' then', 3.0, 3.2), (' we', 3.2, 3.4),
+            (' stop.', 3.4, 3.9))))
+        tts = FakeTTS(seconds=lambda t: len(t) / 13)
+        FakeLLM.requests = []
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \
+                patch('httpx.AsyncClient', FakeLLM), \
+                patch('omlx.transcription.translation.translation_connection', return_value=('http://x/v1', {})):
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * 6, dtype=np.float32), 16000)
+            with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))):
+                *_, (_, track, rate, stats) = [e async for e in dub_parts(
+                    FakeSTT(tts), types.SimpleNamespace(_model=tts), recording, meta, use_translation=True,
+                    timing_engine=timing, translation_model='m')]
+                spoken = [call[0] for call in tts.calls]
+                self.assertNotIn(long, ' '.join(spoken), 'the long translation is never synthesised')
+                self.assertEqual(stats['shortened'], 1)
+                request = FakeLLM.requests[0]
+                self.assertEqual(request['model'], 'm')
+                self.assertIn('So we test.', request['messages'][1]['content'], 'the original goes along')
+                # A second run takes the shortened text from the cache: no new model request.
+                FakeLLM.requests = []
+                [e async for e in dub_parts(FakeSTT(tts), types.SimpleNamespace(_model=tts), recording, meta,
+                                            use_translation=True, timing_engine=timing, translation_model='m')]
+                self.assertEqual(FakeLLM.requests, [])
+
+    async def test_without_translation_nothing_is_rewritten(self):
+        _, track, rate, stats = await DubTests.dub(self, 0.3)
+        self.assertEqual(stats['shortened'], 0)
+
+
 class ExportTests(unittest.TestCase):
     @unittest.skipUnless(recordings.tool('ffmpeg'), 'needs ffmpeg')
     def test_video_is_kept_and_gets_the_new_track_only(self):

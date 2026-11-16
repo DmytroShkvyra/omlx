@@ -2125,6 +2125,11 @@
                                 <input type="checkbox" x-model="fillerPauses" @change="saveMarkPreferences()">
                                 <span>«Е-е» → пауза в озвученні</span>
                             </label>
+                            <label class="flex items-center gap-2 cursor-pointer"
+                                title="Для відео з перекладом: одразу після тексту зробити дубляж. Переклад кожної репліки за потреби скорочується, щоб вміститися в її час у відео; звук оригіналу замінюється.">
+                                <input type="checkbox" x-model="dubAuto" @change="saveMarkPreferences()">
+                                <span>Дубляж відео одразу</span>
+                            </label>
                             <div class="flex items-center gap-1.5">
                                 <span style="color:var(--text-tertiary)">Мова мовлення:</span>
                                 <select x-model="recognitionLanguage" :disabled="isCurrentChatStreaming()"
@@ -3173,6 +3178,7 @@
             stylesUpload: false,     // ask for and show speaking-style marks
             rawTagsUpload: false,    // show <ev:*>/<sty:*> tokens verbatim
             fillerPauses: true,      // speak hesitations ("е-е") as pauses
+            dubAuto: true,           // dub a translated video right after its transcript
             targetLanguage: 'Ukrainian',
             // Fork fix: live boundary chunks and file segments were each
             // auto-detecting language independently (language=None), so a
@@ -6499,6 +6505,7 @@
                 this.stylesUpload = saved.styles === true;
                 this.rawTagsUpload = saved.raw === true;
                 this.fillerPauses = saved.fillerPauses !== false;
+                this.dubAuto = saved.dubAuto !== false;
             } else if (localStorage.getItem('nemotron-nonverbal') === 'true') {
                 // The earlier single option meant sounds and styles together.
                 this.soundsUpload = this.stylesUpload = true;
@@ -6510,7 +6517,7 @@
         try {
             localStorage.setItem('nemotron-marks', JSON.stringify({
                 sounds: !!this.soundsUpload, styles: !!this.stylesUpload, raw: !!this.rawTagsUpload,
-                fillerPauses: !!this.fillerPauses,
+                fillerPauses: !!this.fillerPauses, dubAuto: !!this.dubAuto,
             }));
         } catch (e) { /* The current choice still applies without persistent storage. */ }
     },
@@ -6820,7 +6827,7 @@
         }
     },
 
-    async dubTranscription(msg) {
+    async dubTranscription(msg, chatId = null) {
         // Dubbing: every phrase at its original time, the original sound replaced.
         const meta = msg?._transcriptionMeta;
         if (!meta?.audio_id || this.isSpeechBusy(msg)) return;
@@ -6855,7 +6862,7 @@
                         video_name: event.video_name, seconds: event.seconds, stats: event.stats,
                         made: new Date().toISOString() } };
                     set('dubPreview', '');
-                    this.saveCurrentChat?.();
+                    this.saveCurrentChat?.(chatId || this.currentChatId);
                 } else if (event.type === 'error') throw new Error(event.detail);
                 else if (event.type === 'done') finished = true;
             };
@@ -7266,6 +7273,8 @@
                         finalText = data.text ?? stream.streamingContent;
                         finalSegments = data.segments || null;
                         finalMeta = this.transcriptionMeta(data, requestModel, language);
+                        // The dubbing step shortens translations with the same model.
+                        if (finalMeta && translate) finalMeta.translation_model = translationModel || null;
                     }
                 }
             }
@@ -7282,6 +7291,13 @@
             });
             this.saveCurrentChat(chatId, chatSession.messages, chatSession.model, chatSession.systemPrompt);
             if (this.currentChatId === chatId) this.scheduleEnhanceMessages();
+            // A translated video is dubbed right away: the translation exists now,
+            // and every phrase is fitted to its segment while it is spoken.
+            const isVideo = file?.type?.startsWith('video/') || /\.(mp4|mkv|mov|m4v|webm|avi)$/i.test(filename || '');
+            if (this.dubAuto && translate && isVideo && finalMeta?.audio_id && Array.isArray(finalMeta.translation_annotations)) {
+                const message = chatSession.messages[chatSession.messages.length - 1];
+                this.dubTranscription(message, chatId);
+            }
         } catch (error) {
             if (error.name === 'AbortError') {
                 // Keep whatever partial transcript already streamed in
