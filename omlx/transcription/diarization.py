@@ -33,6 +33,20 @@ _REPETITION_LOOP = re.compile(r'(.{1,80}?)\1{5,}\Z', re.DOTALL)
 _REPETITION_WINDOW = 4000
 
 
+# Nemotron writes well under 10 tokens per second of speech, even with event
+# and style tokens. A decode of a short window may take at most this many
+# (plus a margin), so a repetition loop costs seconds instead of running to
+# DEFAULT_MAX_TOKENS: a 10 s mic window that locked onto a loop used to block
+# the engine for 4.5 minutes.
+TOKENS_PER_AUDIO_SECOND = 30
+TOKEN_MARGIN = 256
+
+
+def token_budget(seconds, ceiling=None):
+    ceiling = DEFAULT_MAX_TOKENS if not ceiling else ceiling
+    return max(TOKEN_MARGIN, min(int(ceiling), int(TOKENS_PER_AUDIO_SECOND * max(seconds, 0)) + TOKEN_MARGIN))
+
+
 def _trim_repetition_loop(text):
     # Return (trimmed_text, True) if text ends in a repeated loop.
     tail = text[-_REPETITION_WINDOW:]
@@ -203,7 +217,11 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             if tail:
                 yield audio._sse_event({'type': 'transcript.text.delta', 'delta': tail})
         if not hallucination_truncated and generation_tokens >= max_tokens:
-            raise RuntimeError('Досягнуто ліміт тексту; результат неповний. Повторіть з більшим max_tokens.')
+            if max_tokens >= DEFAULT_MAX_TOKENS:
+                raise RuntimeError('Досягнуто ліміт тексту; результат неповний. Повторіть з більшим max_tokens.')
+            # A duration-bounded budget (live mic windows) is only exceeded by a
+            # degenerate generation: keep what precedes the loop.
+            hallucination_truncated = True
         await iterator.aclose()
         text = ''.join(raw)
         if hallucination_truncated:

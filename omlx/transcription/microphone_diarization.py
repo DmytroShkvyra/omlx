@@ -36,7 +36,7 @@ import tempfile
 import time
 import wave
 
-from .diarization import DEFAULT_MAX_TOKENS, transcription_events
+from .diarization import DEFAULT_MAX_TOKENS, token_budget, transcription_events
 from .nonverbal import annotate, split_raw
 from .recordings import store as store_recording
 from .streaming_saa import StreamingSpeakerSession
@@ -314,7 +314,9 @@ async def run_microphone_session(websocket, engine, model, directory, max_bytes,
             path = await snapshot
             Path(path).unlink(missing_ok=True)
             raise
-        events = transcription_events(engine, path, model, DEFAULT_MAX_TOKENS, language, None,
+        # Bounded by the window length: a looping decode must not stall the session.
+        budget = token_budget((size - start) / BYTES_PER_SECOND)
+        events = transcription_events(engine, path, model, budget, language, None,
                                       diarize=diarize, translate=translate, target_language=target_language,
                                       translation_model=translation_model, translation_context=translation_context,
                                       **({'visual': visual} if visual is not None else {}),

@@ -1057,6 +1057,8 @@ class STTEngine(BaseNonStreamingEngine):
             get_mlx_executor(), lambda: _load_audio_samples(audio_path)
         )
         segments = _split_audio_segments(samples, REALTIME_SAMPLE_RATE)
+        from ..transcription.runtime import is_nemotron_model
+        is_nemotron = is_nemotron_model(model)
 
         # Segment deltas are plain text; timestamps are meaningless across
         # independently decoded segments.
@@ -1073,6 +1075,12 @@ class STTEngine(BaseNonStreamingEngine):
             for segment in segments:
                 def _decode_segment(segment=segment):
                     gen_kwargs = dict(kwargs)
+                    if is_nemotron:
+                        # Fork fix: generate() has no loop guard; bound it by the
+                        # segment length so a repetition loop stops in seconds.
+                        from ..transcription.diarization import token_budget
+                        gen_kwargs["max_tokens"] = token_budget(
+                            len(segment) / REALTIME_SAMPLE_RATE, gen_kwargs.get("max_tokens"))
                     generate_language = _normalize_stt_generate_language(
                         model, language
                     )
