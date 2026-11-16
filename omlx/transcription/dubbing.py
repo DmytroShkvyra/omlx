@@ -38,9 +38,10 @@ from .voice_synthesis import (FRAME_SECONDS, SAMPLE_RATE, _TAG, Voices, load_rec
 
 logger = logging.getLogger('omlx.transcription.speech')
 
-MAX_SPEEDUP = 1.3          # beyond this sped-up speech gets hard to follow
-MERGE_GAP_SECONDS = 0.6    # a shorter pause inside one speaker's speech joins two phrases
-MERGE_MAX_CHARS = 300
+MAX_SPEEDUP = 1.35         # beyond this sped-up speech gets hard to follow
+EARLY_SECONDS = 0.4        # a phrase too long for its slot may start this much early, in silence
+MERGE_GAP_SECONDS = 0.3    # a shorter pause inside one speaker's speech joins two phrases
+MERGE_MAX_CHARS = 160      # longer joined phrases lose their inner timing
 GUARD_SECONDS = 0.1        # silence kept before the next phrase
 PIECE_GAP_SECONDS = 0.12   # between sentence groups of one phrase
 _SENTENCE = re.compile(r'[^.!?…]+(?:[.!?…]+["»”’)\]]*|$)\s*')
@@ -277,6 +278,10 @@ async def dub_parts(stt_engine, tts_engine, recording, meta, use_translation=Fal
             place = max(phrase['start'], cursor)
             following = phrases[p + 1]['start'] if p + 1 < len(phrases) else duration + GUARD_SECONDS
             available = max(following - GUARD_SECONDS - place, 0.25)
+            if len(audio) / rate > available:
+                # Too long: start a little early when the preceding stretch is silent.
+                place = max(cursor, phrase['start'] - EARLY_SECONDS)
+                available = max(following - GUARD_SECONDS - place, 0.25)
             if len(audio) / rate > available * 1.01:
                 audio = wsola(audio, min(len(audio) / rate / available, MAX_SPEEDUP), rate)
                 stats['stretched'] += 1
@@ -284,7 +289,7 @@ async def dub_parts(stt_engine, tts_engine, recording, meta, use_translation=Fal
             if begin + len(audio) > len(track):
                 track = np.concatenate([track, np.zeros(begin + len(audio) - len(track), dtype=np.float32)])
             track[begin:begin + len(audio)] += audio
-            late = place - phrase['start']
+            late = max(0.0, place - phrase['start'])
             stats['late_max'] = max(stats['late_max'], late)
             stats['late_total'] += late
             cursor = place + len(audio) / rate + 0.05
