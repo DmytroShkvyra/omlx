@@ -116,12 +116,12 @@ class ExportTests(unittest.TestCase):
         ffmpeg = recordings.tool('ffmpeg')
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \
                 patch.object(recordings, '_directory', return_value=Path(folder)):
-            source = Path(folder) / 'upload.mp4'
+            source = Path(folder) / 'upload.m4a'  # video uploads are saved under this name
             subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:d=2', '-f', 'lavfi',
                             '-i', 'sine=f=300:d=2', '-shortest', '-c:v', 'libx264', '-c:a', 'aac', str(source)],
                            check=True)
             audio_id = recordings.store(source)
-            self.assertIsNotNone(recordings.video(audio_id))
+            self.assertEqual(recordings.video(audio_id).suffix, '.mp4')
             files = export(np.zeros(48000, dtype=np.float32), 24000, audio_id)
             self.assertEqual(recordings.dub_file(audio_id, 'video'), files['video'])
             probe = subprocess.run([recordings.tool('ffprobe'), '-v', 'error', '-show_entries', 'stream=codec_type',

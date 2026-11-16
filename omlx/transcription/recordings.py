@@ -50,25 +50,39 @@ def tool(name):
         (p for p in (f'/opt/homebrew/bin/{name}', f'/usr/local/bin/{name}') if os.path.exists(p)), None)
 
 
-def has_video(source):
-    """True for a real picture stream (not an MP3/M4A cover image)."""
+def video_container(source):
+    """File suffix for a source with a real picture stream (not an MP3/M4A cover
+    image), from the actual container; None for audio. Uploads may carry a
+    misleading name (video uploads are saved as .m4a)."""
     import json
     ffprobe = tool('ffprobe')
     if ffprobe is None:
-        return False
+        return None
     try:
         out = subprocess.run([ffprobe, '-v', 'error', '-select_streams', 'v', '-show_entries',
-                              'stream=index:stream_disposition=attached_pic', '-of', 'json', str(source)],
-                             capture_output=True, check=True, timeout=60).stdout
+                              'stream=index:stream_disposition=attached_pic:format=format_name',
+                              '-of', 'json', str(source)], capture_output=True, check=True, timeout=60).stdout
     except (subprocess.SubprocessError, OSError):
-        return False
-    return any(not (stream.get('disposition') or {}).get('attached_pic')
-               for stream in json.loads(out or b'{}').get('streams', []))
+        return None
+    info = json.loads(out or b'{}')
+    if not any(not (stream.get('disposition') or {}).get('attached_pic') for stream in info.get('streams', [])):
+        return None
+    names = (info.get('format') or {}).get('format_name', '').split(',')
+    suffix = Path(source).suffix.lower()
+    if 'mp4' in names or 'mov' in names:
+        return suffix if suffix in ('.mp4', '.mov', '.m4v') else '.mp4'
+    if 'matroska' in names or 'webm' in names:
+        return '.webm' if suffix == '.webm' else '.mkv'
+    return suffix if re.fullmatch(r'\.[a-z0-9]{1,5}', suffix) else '.video'
+
+
+def has_video(source):
+    return video_container(source) is not None
 
 
 def _keep_video(source, directory, audio_id):
-    suffix = Path(source).suffix.lower()
-    if not re.fullmatch(r'\.[a-z0-9]{1,5}', suffix) or not has_video(source):
+    suffix = video_container(source)
+    if suffix is None:
         return
     target = directory / f'{audio_id}.video{suffix}'
     try:
