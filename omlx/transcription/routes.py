@@ -224,17 +224,16 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
 
     dubbing = payload.get('mode') == 'dub'
     timing_engine = None
-    if dubbing:
-        # Parakeet gives word times of the original; without it phrases are
-        # placed by the speech stretches Sortformer hears.
-        for model_id in [m for m in pool.get_model_ids() if 'parakeet' in m.lower()]:
-            try:
-                candidate = await pool.get_engine(audio._resolve_model(model_id))
-            except Exception:
-                continue
-            if isinstance(candidate, STTEngine):
-                timing_engine = candidate
-                break
+    # Parakeet gives word times of the original (phrase boundaries and, for
+    # dubbing, their places); without it the speech stretches Sortformer hears are used.
+    for model_id in [m for m in pool.get_model_ids() if 'parakeet' in m.lower()]:
+        try:
+            candidate = await pool.get_engine(audio._resolve_model(model_id))
+        except Exception:
+            continue
+        if isinstance(candidate, STTEngine):
+            timing_engine = candidate
+            break
     engines = [e for e in (stt_engine, tts_engine, timing_engine) if e is not None]
 
     async def pinned(events):
@@ -254,15 +253,14 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
                 await engine._finish_activity(activity)
 
     options = dict(use_translation=bool(payload.get('use_translation')), language=payload.get('language') or None,
-                   fillers=fillers)
+                   fillers=fillers, timing_engine=timing_engine)
     if dubbing:
         from .dubbing import dub_parts, export
         audio_id = payload.get('audio_id')
 
         async def dub_lines():
             try:
-                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta,
-                                                    timing_engine=timing_engine, **options)):
+                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta, **options)):
                     if await request.is_disconnected():
                         return
                     if event[0] == 'progress':

@@ -7,7 +7,8 @@ speak a transcription, so the audio must outlive the request that produced
 the transcript. Only the newest MAX_RECORDINGS younger than MAX_AGE_DAYS are
 kept. An uploaded video is kept next to its audio (a hard link, so no copy on
 the same disk; at most MAX_VIDEOS) for dubbing, and dubbing results live next
-to them: <id>.dub.wav and <id>.dub.<video suffix>.
+to them: <id>.dub.wav and <id>.dub.<video suffix>, as does the cache of
+synthesised pieces, <id>.speech/.
 """
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from .runtime import runtime_directory
 
 MAX_RECORDINGS = 50
 MAX_VIDEOS = 5
+MAX_SPEECH_CACHES = 10   # synthesised pieces kept for re-speaking and dubbing
 MAX_AGE_DAYS = 14
 _ID = re.compile(r'^[0-9a-f]{32}$')
 
@@ -35,8 +37,14 @@ def _prune(directory):
     cutoff = time.time() - MAX_AGE_DAYS * 86400
     for index, path in enumerate(files):
         if index >= MAX_RECORDINGS or path.stat().st_mtime < cutoff:
-            for sibling in directory.glob(path.stem + '.*'):  # its video and dubbing results
-                sibling.unlink(missing_ok=True)
+            for sibling in directory.glob(path.stem + '.*'):  # its video, speech cache, dubbing
+                if sibling.is_dir():
+                    shutil.rmtree(sibling, ignore_errors=True)
+                else:
+                    sibling.unlink(missing_ok=True)
+    caches = sorted(directory.glob('*.speech'), key=lambda p: p.stat().st_mtime, reverse=True)
+    for cache in caches[MAX_SPEECH_CACHES:]:
+        shutil.rmtree(cache, ignore_errors=True)
     videos = sorted(directory.glob('*.video.*'), key=lambda p: p.stat().st_mtime, reverse=True)
     for path in videos[MAX_VIDEOS:]:
         audio_id = path.name.split('.')[0]

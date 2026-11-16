@@ -22,9 +22,15 @@ Nemotron STT engine. Steps:
    speaker becomes a second, target-language reference for the rest (a fixed
    anchor: chaining every piece to the previous one drifts); and silence and
    loudness are evened out so pieces join with the same pauses and volume.
+5. Cache: every accepted piece is kept next to the recording (<id>.speech/),
+   keyed by speaker voice and text. Speaking and dubbing share one phrase plan
+   (dubbing.plan), so their pieces are the same and a second run, in either
+   mode, takes them from the cache instead of generating them again.
 """
 import asyncio
+import hashlib
 import io
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -211,10 +217,11 @@ class Voices:
     another language or read something else; each speaker's first good longer
     piece becomes a second, target-language reference (the anchor)."""
 
-    def __init__(self, stt_engine, tts_engine, folder, language=None):
+    def __init__(self, stt_engine, tts_engine, folder, language=None, cache_dir=None):
         from omlx.engine_core import get_mlx_executor
         self.stt_engine, self.tts_model = stt_engine, tts_engine._model
         self.folder, self.language = Path(folder), language
+        self.cache_dir, self.cached, self.generated = (Path(cache_dir) if cache_dir else None), 0, 0
         self.loop, self.executor = asyncio.get_running_loop(), get_mlx_executor()
         self.sample_rate = self.tts_model.sample_rate
         self.references, self.anchors, self.ready = {}, {}, {}
@@ -304,6 +311,37 @@ class Voices:
         return (len(spoken_words(piece)) >= ANCHOR_MIN_WORDS and '<|sfx:' not in piece
                 and '<|style:' not in piece)
 
+    def _cache_file(self, piece, slot):
+        if self.cache_dir is None:
+            return None
+        model = getattr(self.tts_model, 'name', None) or type(self.tts_model).__name__
+        key = f'{model}|{slot}|{self.spans.get(slot)}|{piece}'
+        return self.cache_dir / (hashlib.sha1(key.encode()).hexdigest() + '.npz')
+
+    async def speak_cached(self, piece, slot):
+        """speak(), but a piece accepted before for this voice comes from the cache."""
+        cached = self._cache_file(piece, slot)
+        if cached is not None and cached.exists():
+            try:
+                with np.load(cached) as data:
+                    if int(data['rate']) == self.sample_rate:
+                        self.cached += 1
+                        return data['audio'].astype(np.float32) / 32767, float(data['score'])
+            except (OSError, ValueError, KeyError):
+                pass  # a damaged entry is generated again
+        audio, score = await self.speak(piece, slot)
+        self.generated += 1
+        if cached is not None and score >= GOOD_MATCH:
+            try:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                partial = cached.with_name(cached.stem + '.part.npz')
+                np.savez(partial, audio=(np.clip(audio, -1, 1) * 32767).astype(np.int16),
+                         rate=self.sample_rate, score=score)
+                os.replace(partial, cached)
+            except OSError:
+                pass  # the cache is an optimisation only
+        return audio, score
+
     async def remember(self, slot, piece, audio, score):
         import soundfile as sf
         if slot not in self.anchors and score >= GOOD_MATCH and len(audio) >= ANCHOR_MIN_SECONDS * self.sample_rate:
@@ -320,12 +358,12 @@ class Voices:
             self.tried_anchor.add(slot)
             ahead = next(((k, p) for k, p, s in later if s == slot and self.anchor_worthy(p)), None)
             if ahead is not None:
-                audio, score = await self.speak(ahead[1], slot)
+                audio, score = await self.speak_cached(ahead[1], slot)
                 self.ready[ahead[0]] = audio
                 await self.remember(slot, ahead[1], audio, score)
         if key in self.ready:
             return self.ready.pop(key)
-        audio, score = await self.speak(piece, slot)
+        audio, score = await self.speak_cached(piece, slot)
         if self.anchor_worthy(piece):
             await self.remember(slot, piece, audio, score)
         return audio
@@ -348,49 +386,64 @@ def spoken_turns(meta, use_translation):
     return annotations
 
 
+def speech_cache(recording):
+    """Where the accepted pieces of a recording are kept (removed with the recording)."""
+    recording = Path(recording)
+    return recording.parent / (recording.stem + '.speech')
+
+
 async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
-                           fillers='pause'):
+                           fillers='pause', timing_engine=None):
     """Yield ('progress', message) and ('audio', float32 array, sample_rate) events.
 
     There is no length limit: the script is synthesised piece by piece and
     every piece is yielded as soon as it is ready, so long transcriptions
     stream instead of being rejected. Hesitation sounds ("е-е", "ем") become
-    pauses unless fillers is 'keep' ('drop' removes them without a pause)."""
+    pauses unless fillers is 'keep' ('drop' removes them without a pause).
+    Pauses between phrases follow the original (0.25-1 s)."""
+    from .dubbing import plan
     turns = spoken_turns(meta, use_translation)
-    script = [{'speaker': turn.get('speaker'), 'text': higgs_turn(turn, fillers)} for turn in turns
-              if (turn.get('text') or '').strip()]
-    script = [item for item in script if item['text'].strip()]
-    if not script:
+    speakers = [t.get('speaker') for t in turns if (t.get('text') or '').strip()]
+    if not speakers:
         raise ValueError('Немає тексту для озвучення.')
     samples = load_recording(recording)
     yield ('progress', 'Визначаю мовців і шукаю зразки їхніх голосів…')
     with tempfile.TemporaryDirectory() as folder:
-        voices = Voices(stt_engine, tts_engine, folder, language)
-        await voices.prepare(samples, meta, [item['speaker'] for item in script])
+        voices = Voices(stt_engine, tts_engine, folder, language, cache_dir=speech_cache(recording))
+        await voices.prepare(samples, meta, speakers)
+        yield ('progress', 'Ділю текст на фрази за оригіналом…')
+        phrases, _ = await plan(voices, recording, samples, meta, use_translation, fillers, timing_engine)
+        if not phrases:
+            raise ValueError('Немає тексту для озвучення.')
         sample_rate = voices.sample_rate
-        turn_gap = np.zeros(int(TURN_GAP_SECONDS * sample_rate), dtype=np.float32)
-        piece_gap = np.zeros(int(PIECE_GAP_SECONDS * sample_rate), dtype=np.float32)
-        pieces = [(item, piece, voices.slot(item['speaker'])) for item in script
-                  for piece in split_pieces(item['text'])]
+        pieces = [(p, piece, voices.slot(phrase['speaker'])) for p, phrase in enumerate(phrases)
+                  for piece in split_pieces(phrase['text'])]
         items = [(index, piece, slot) for index, (_, piece, slot) in enumerate(pieces)]
-        for index, (item, piece, slot) in enumerate(pieces):
+        for index, (p, piece, slot) in enumerate(pieces):
             yield ('progress', f'Озвучую частину {index + 1} з {len(pieces)} '
                                f'({len(voices.references)} голос(и) мовців)…')
             audio = await voices.take(index, piece, slot, items[index + 1:])
-            last_of_turn = index + 1 == len(pieces) or pieces[index + 1][0] is not item
-            yield ('audio', np.concatenate([audio, turn_gap if last_of_turn else piece_gap]), sample_rate)
-        if voices.retried:
-            logger.info('Voice synthesis: %d regenerations for %d pieces after the check',
-                        voices.retried, len(pieces))
-
+            if index + 1 < len(pieces) and pieces[index + 1][0] == p:
+                pause = PIECE_GAP_SECONDS
+            elif index + 1 < len(pieces):
+                here, after = phrases[p], phrases[pieces[index + 1][0]]
+                pause = min(max(after['start'] - here['end'], PIECE_GAP_SECONDS), 1.0)
+                if after['speaker'] != here['speaker']:
+                    pause = max(pause, TURN_GAP_SECONDS)
+            else:
+                pause = TURN_GAP_SECONDS
+            yield ('audio', np.concatenate([audio, np.zeros(int(pause * sample_rate), dtype=np.float32)]),
+                   sample_rate)
+        logger.info('Voice synthesis: %d pieces, %d from the cache, %d regenerations after the check',
+                    len(pieces), voices.cached, voices.retried)
 
 
 async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
-                     fillers='pause'):
+                     fillers='pause', timing_engine=None):
     """WAV bytes of the whole transcription (non-streaming callers)."""
     audio, sample_rate, turns = [], 24000, 0
     async for event in synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation, language,
-                                        fillers):
+                                        fillers, timing_engine):
         if event[0] == 'audio':
             audio.append(event[1])
             sample_rate = event[2]

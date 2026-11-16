@@ -137,8 +137,8 @@ class SynthesisTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_long_scripts_stream_part_by_part_with_progress(self):
         probs = runs((60, [0]))
-        sentence = 'Це досить довге речення для перевірки. '
-        meta = {'diarize': False, 'model_text': '', 'annotations': [{'text': sentence * 300, 'marks': [], 'spans': []}]}
+        text = ''.join(f'Це досить довге речення номер {i} для перевірки. ' for i in range(300))
+        meta = {'diarize': False, 'model_text': '', 'annotations': [{'text': text, 'marks': [], 'spans': []}]}
         tts = FakeTTS()
         stt = FakeSTT(tts)
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:

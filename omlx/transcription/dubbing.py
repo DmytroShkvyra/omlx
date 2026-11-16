@@ -11,12 +11,14 @@
    sentences by their relative position in the turn (translation keeps the
    order); consecutive sentences that land on the same original sentence form
    one phrase, which gets the time of the original sentences it covers.
+   Phrases of one speaker said without a real pause are joined (up to
+   MERGE_MAX_CHARS). Speaking (voice_synthesis) uses the same plan, so both
+   modes synthesise the same pieces and share the cache.
 3. Fitting: each phrase starts where the original did and may run until the
-   next phrase starts. If it is much too long it is generated again with
-   Higgs' fast-speech tag; what is still too long is sped up without changing
-   the pitch (WSOLA, at most MAX_SPEEDUP). If even that does not fit, the
-   phrase overruns and the following ones start a little later; the delay is
-   recovered in the next pause.
+   next phrase starts. What is too long is sped up without changing the pitch
+   (WSOLA, at most MAX_SPEEDUP); nothing is generated a second time for it. If
+   even that does not fit, the phrase overruns and the following ones start a
+   little later; the delay is recovered in the next pause.
 4. The result is one track exactly as long as the original. It replaces the
    original sound: the kept video gets this track instead (FFmpeg, the video
    stream is copied unchanged).
@@ -31,18 +33,17 @@ import tempfile
 import numpy as np
 
 from .nonverbal import WORD, higgs_turn
-from .voice_synthesis import (FRAME_SECONDS, SAMPLE_RATE, _TAG, Voices, load_recording, split_pieces,
-                              spoken_turns)
+from .voice_synthesis import (FRAME_SECONDS, SAMPLE_RATE, _TAG, Voices, load_recording, speech_cache,
+                              split_pieces, spoken_turns)
 
 logger = logging.getLogger('omlx.transcription.speech')
 
 MAX_SPEEDUP = 1.3          # beyond this sped-up speech gets hard to follow
-SPEED_TAG_RATIO = 1.2      # longer than this: generate again with <|prosody:speed_fast|>
+MERGE_GAP_SECONDS = 0.6    # a shorter pause inside one speaker's speech joins two phrases
+MERGE_MAX_CHARS = 300
 GUARD_SECONDS = 0.1        # silence kept before the next phrase
 PIECE_GAP_SECONDS = 0.12   # between sentence groups of one phrase
-SPEED_TAG = '<|prosody:speed_fast|>'
 _SENTENCE = re.compile(r'[^.!?…]+(?:[.!?…]+["»”’)\]]*|$)\s*')
-_LEADING_TAGS = re.compile(r'^\s*((?:<\|[^|]*\|>)*)')
 
 
 def _norm(word):
@@ -159,20 +160,45 @@ def plan_phrases(source_turns, target_turns, times, fillers='pause'):
             phrases.append({'start': src[j]['start'], 'end': max(src[last]['end'], src[j]['start']),
                             'speaker': target.get('speaker', source.get('speaker')),
                             'text': ' '.join(sentences)})
-    phrases.sort(key=lambda p: p['start'])
     return phrases
 
 
-def with_speed(text):
-    """The same Higgs input with the fast-speech tag on every sentence."""
+def merge_phrases(phrases):
+    """Join phrases of one speaker said without a real pause (fewer, more natural pieces)."""
     out = []
-    for sentence in _SENTENCE.findall(text) or [text]:
-        if 'prosody:speed_' in sentence:
-            out.append(sentence)
-            continue
-        tags = _LEADING_TAGS.match(sentence).group(1)
-        out.append(tags + SPEED_TAG + sentence.lstrip()[len(tags):])
-    return ' '.join(s.strip() for s in out if s.strip())
+    for phrase in phrases:
+        last = out[-1] if out else None
+        if (last is not None and last['speaker'] == phrase['speaker']
+                and phrase['start'] - last['end'] < MERGE_GAP_SECONDS
+                and len(_TAG.sub('', last['text'] + phrase['text'])) <= MERGE_MAX_CHARS):
+            last['text'] += ' ' + phrase['text']
+            last['end'] = max(last['end'], phrase['end'])
+        else:
+            out.append(dict(phrase))
+    return out
+
+
+async def plan(voices, recording, samples, meta, use_translation, fillers='pause', timing_engine=None):
+    """(phrases, timing kind) for speaking and dubbing alike; voices must be prepared."""
+    source_turns = meta.get('annotations') or []
+    target_turns = spoken_turns(meta, use_translation)
+    if len(target_turns) != len(source_turns):
+        target_turns = source_turns
+    duration = len(samples) / SAMPLE_RATE
+    timed = []
+    if timing_engine is not None:
+        try:
+            aligned = await voices.loop.run_in_executor(
+                voices.executor, lambda: timing_engine._model.generate(
+                    str(recording), chunk_duration=120, overlap_duration=15))
+            timed = timed_words(aligned)
+        except Exception as exc:  # timing falls back to the speech stretches
+            logger.warning('Word timing with %s failed: %s', type(timing_engine._model).__name__, exc)
+    source_words = [w for turn in source_turns for w in WORD.findall(turn.get('text') or '')]
+    voiced = voices.probs.max(axis=1) > 0.5 if voices.probs is not None and len(voices.probs) else None
+    times = source_word_times(source_words, timed, duration, voiced)
+    phrases = merge_phrases(plan_phrases(source_turns, target_turns, times, fillers))
+    return phrases, ('parakeet' if timed else 'speech-activity')
 
 
 def wsola(audio, rate, sample_rate):
@@ -219,33 +245,17 @@ def clock(seconds):
 async def dub_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
                     fillers='pause', timing_engine=None):
     """Yield ('progress', message) events and finally ('track', audio, sample_rate, stats)."""
-    source_turns = meta.get('annotations') or []
-    target_turns = spoken_turns(meta, use_translation)
-    if len(target_turns) != len(source_turns):
-        target_turns = source_turns
-    speakers = [t.get('speaker') for t in target_turns if (t.get('text') or '').strip()]
+    speakers = [t.get('speaker') for t in spoken_turns(meta, use_translation) if (t.get('text') or '').strip()]
     if not speakers:
         raise ValueError('Немає тексту для озвучення.')
     samples = load_recording(recording)
     duration = len(samples) / SAMPLE_RATE
     yield ('progress', 'Визначаю мовців і шукаю зразки їхніх голосів…')
     with tempfile.TemporaryDirectory() as folder:
-        voices = Voices(stt_engine, tts_engine, folder, language)
+        voices = Voices(stt_engine, tts_engine, folder, language, cache_dir=speech_cache(recording))
         await voices.prepare(samples, meta, speakers)
         yield ('progress', 'Визначаю, коли звучить кожне слово оригіналу…')
-        timed = []
-        if timing_engine is not None:
-            try:
-                aligned = await voices.loop.run_in_executor(
-                    voices.executor, lambda: timing_engine._model.generate(
-                        str(recording), chunk_duration=120, overlap_duration=15))
-                timed = timed_words(aligned)
-            except Exception as exc:  # timing falls back to the speech stretches
-                logger.warning('Dubbing: word timing with %s failed: %s', type(timing_engine._model).__name__, exc)
-        source_words = [w for turn in source_turns for w in WORD.findall(turn.get('text') or '')]
-        voiced = voices.probs.max(axis=1) > 0.5 if voices.probs is not None and len(voices.probs) else None
-        times = source_word_times(source_words, timed, duration, voiced)
-        phrases = plan_phrases(source_turns, target_turns, times, fillers)
+        phrases, timing = await plan(voices, recording, samples, meta, use_translation, fillers, timing_engine)
         if not phrases:
             raise ValueError('Немає тексту для озвучення.')
 
@@ -254,26 +264,19 @@ async def dub_parts(stt_engine, tts_engine, recording, meta, use_translation=Fal
         gap = np.zeros(int(PIECE_GAP_SECONDS * rate), dtype=np.float32)
         items = [((p, k), piece, voices.slot(phrase['speaker'])) for p, phrase in enumerate(phrases)
                  for k, piece in enumerate(split_pieces(phrase['text']))]
-        cursor, stats = 0.0, {'phrases': len(phrases), 'fast': 0, 'stretched': 0, 'late_max': 0.0,
-                              'late_total': 0.0, 'timing': 'parakeet' if timed else 'speech-activity'}
+        cursor, stats = 0.0, {'phrases': len(phrases), 'stretched': 0, 'late_max': 0.0, 'late_total': 0.0,
+                              'timing': timing}
         for p, phrase in enumerate(phrases):
             yield ('progress', f'Озвучую репліку {p + 1} з {len(phrases)} (на {clock(phrase["start"])} '
                                f'з {clock(duration)})…')
-            mine = [(i, item) for i, item in enumerate(items) if item[0][0] == p]
             parts = []
-            for i, (key, piece, slot) in mine:
-                parts.extend([await voices.take(key, piece, slot, items[i + 1:]), gap])
+            for i, (key, piece, slot) in enumerate(items):
+                if key[0] == p:
+                    parts.extend([await voices.take(key, piece, slot, items[i + 1:]), gap])
             audio = np.concatenate(parts[:-1]) if parts else np.zeros(0, dtype=np.float32)
             place = max(phrase['start'], cursor)
             following = phrases[p + 1]['start'] if p + 1 < len(phrases) else duration + GUARD_SECONDS
             available = max(following - GUARD_SECONDS - place, 0.25)
-            if len(audio) / rate > available * SPEED_TAG_RATIO:
-                fast = []
-                for _, (key, piece, slot) in mine:
-                    fast.extend([(await voices.speak(with_speed(piece), slot))[0], gap])
-                fast = np.concatenate(fast[:-1])
-                if len(fast) < len(audio):
-                    audio, stats['fast'] = fast, stats['fast'] + 1
             if len(audio) / rate > available * 1.01:
                 audio = wsola(audio, min(len(audio) / rate / available, MAX_SPEEDUP), rate)
                 stats['stretched'] += 1
@@ -287,7 +290,7 @@ async def dub_parts(stt_engine, tts_engine, recording, meta, use_translation=Fal
             cursor = place + len(audio) / rate + 0.05
         stats['late_mean'] = round(stats.pop('late_total') / len(phrases), 2)
         stats['late_max'] = round(stats['late_max'], 2)
-        stats['regenerated'] = voices.retried
+        stats.update(regenerated=voices.retried, from_cache=voices.cached, generated=voices.generated)
         logger.info('Dubbing: %s', stats)
         yield ('track', np.clip(track, -1, 1), rate, stats)
 

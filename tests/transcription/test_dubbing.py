@@ -12,8 +12,9 @@ import numpy as np
 import soundfile as sf
 
 from omlx.transcription import recordings
-from omlx.transcription.dubbing import (dub_parts, export, plan_phrases, source_word_times, timed_words,
-                                        with_speed, wsola)
+from omlx.transcription.dubbing import (dub_parts, export, merge_phrases, plan_phrases, source_word_times,
+                                        timed_words, wsola)
+from omlx.transcription.voice_synthesis import synthesize_parts
 from omlx.transcription.nonverbal import annotate
 from tests.transcription.test_microphone_diarization import ARTIFACTS
 from tests.transcription.test_voice_synthesis import FakeSTT, FakeTTS, runs
@@ -62,10 +63,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([(p['start'], p['end'], p['text']) for p in phrases],
                          [(1.0, 2.2, 'Привіт. Друзі мої.')])
 
-    def test_speed_tag_goes_after_the_leading_tags_of_every_sentence(self):
-        self.assertEqual(with_speed('<|emotion:sadness|>Перше. Друге <|prosody:pause|> тут.'),
-                         '<|emotion:sadness|><|prosody:speed_fast|>Перше. <|prosody:speed_fast|>Друге <|prosody:pause|> тут.')
-
 
 class StretchTests(unittest.TestCase):
     def test_wsola_changes_length_but_not_pitch(self):
@@ -110,6 +107,39 @@ class DubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats['late_max'], 0.0)
 
 
+class CacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_speaking_then_dubbing_generates_nothing_twice(self):
+        text = 'So we test. Then we stop.'
+        meta = {'diarize': False, 'model_text': text, 'annotations': annotate(text, False)}
+        timing = types.SimpleNamespace(_model=types.SimpleNamespace(generate=lambda path, **kw: tokens(
+            (' so', 1.0, 1.2), (' we', 1.2, 1.4), (' test.', 1.4, 1.9), (' then', 6.0, 6.2), (' we', 6.2, 6.4),
+            (' stop.', 6.4, 6.9))))
+        tts = FakeTTS(seconds=lambda t: 0.3 * len(t.split()))
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * 10, dtype=np.float32), 16000)
+            with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))):
+                spoken = [e async for e in synthesize_parts(FakeSTT(tts), types.SimpleNamespace(_model=tts),
+                                                            recording, meta, timing_engine=timing)]
+                first = len(tts.calls)
+                *_, (_, track, rate, stats) = [e async for e in dub_parts(
+                    FakeSTT(tts), types.SimpleNamespace(_model=tts), recording, meta, timing_engine=timing)]
+                self.assertEqual(len(tts.calls), first, 'dubbing reused every spoken piece')
+                self.assertEqual((stats['generated'], stats['from_cache']), (0, 2))
+                self.assertTrue((Path(folder) / 'r.speech').is_dir())
+        self.assertEqual(first, 2)
+        audio = [e for e in spoken if e[0] == 'audio']
+        self.assertEqual(len(audio), 2, 'two phrases: the original pause between them is real')
+        pause = len(audio[0][1]) / 24000 - 0.9
+        self.assertAlmostEqual(pause, 1.0, places=2, msg='the 4 s pause of the original is capped at 1 s')
+
+    def test_phrases_of_one_speaker_without_a_pause_are_joined(self):
+        phrases = [{'start': 0, 'end': 1, 'speaker': 0, 'text': 'А.'}, {'start': 1.2, 'end': 2, 'speaker': 0, 'text': 'Б.'},
+                   {'start': 2.1, 'end': 3, 'speaker': 1, 'text': 'В.'}, {'start': 5, 'end': 6, 'speaker': 1, 'text': 'Г.'}]
+        self.assertEqual([(p['text'], p['start'], p['end']) for p in merge_phrases(phrases)],
+                         [('А. Б.', 0, 2), ('В.', 2.1, 3), ('Г.', 5, 6)])
+
+
 class ExportTests(unittest.TestCase):
     @unittest.skipUnless(recordings.tool('ffmpeg'), 'needs ffmpeg')
     def test_video_is_kept_and_gets_the_new_track_only(self):
@@ -138,8 +168,10 @@ class ExportTests(unittest.TestCase):
                 sf.write(source, np.zeros(160, dtype=np.float32), 16000)
                 ids.append(recordings.store(source, move=True))
                 (Path(folder) / f'{ids[-1]}.dub.wav').write_bytes(b'x')
+                (Path(folder) / f'{ids[-1]}.speech').mkdir()
+                (Path(folder) / f'{ids[-1]}.speech' / 'a.npz').write_bytes(b'x')
             self.assertEqual(sorted(p.name for p in Path(folder).iterdir()),
-                             sorted([f'{ids[1]}.wav', f'{ids[1]}.dub.wav']))
+                             sorted([f'{ids[1]}.wav', f'{ids[1]}.dub.wav', f'{ids[1]}.speech']))
             self.assertIsNone(recordings.video(ids[1]))
 
 
