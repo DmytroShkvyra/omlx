@@ -57,6 +57,16 @@ class TranslationTests(unittest.IsolatedAsyncioTestCase):
         response = json.dumps({'translations': [{'id': 4, 'text': text}]}, ensure_ascii=False)
         self.assertEqual(parse_translation(response, [{'id': 4}]), [text])
 
+    def test_redundant_headers_do_not_discard_the_translation(self):
+        batch = [{'id': 3}, {'id': 9}]
+        response = {'translations': [
+            {'id': 3, 'text': '<think>Перевірю текст.</think>\n**Мовець 7:** Збережіть URL і цифри. https://Host/A?ID=42'},
+            {'id': 9, 'text': '<spk:2> Наступна репліка.\n**Мовець 3**: І ще один рядок.'},
+        ]}
+        self.assertEqual(parse_translation(json.dumps(response), batch), [
+            'Збережіть URL і цифри. https://Host/A?ID=42', 'Наступна репліка.\nІ ще один рядок.',
+        ])
+
     def test_structured_envelope_never_bypasses_turn_validation(self):
         batch = [{'id': 3}, {'id': 9}]
         for values in ([], [{'id': 3, 'text': 'ok'}],

@@ -21,6 +21,11 @@ PREFERRED_MODEL = 'Inkling-2-Mini-oQ4e-mtp'
 MAX_CONTEXT_CHARS = 6000
 _language_build_lock = threading.Lock()
 logger = logging.getLogger(__name__)
+_SPEAKER_HEADER = re.compile(
+    r'^[ \t]*(?:<spk:[0-7]>|\*\*Мовець[ \t]+\d+(?::\*\*|\*\*:))(?=\s|$)[ \t]*',
+    re.MULTILINE,
+)
+_LEADING_REASONING = re.compile(r'^\s*<think>.*?</think>\s*', re.DOTALL)
 
 
 def translation_options(model=None, context=''):
@@ -143,15 +148,21 @@ def parse_translation(content, batch):
         values = [values]
     if not isinstance(values, list) or len(values) != len(batch):
         raise ValueError('Перекладач змінив кількість реплік.')
+    translations = []
     for value, source in zip(values, batch):
         if (not isinstance(value, dict) or type(value.get('id')) is not int
                 or value['id'] != source['id']):
             raise ValueError('Перекладач змінив порядок реплік.')
-        if not isinstance(value.get('text'), str) or not value['text'].strip():
+        text = value.get('text')
+        if not isinstance(text, str):
             raise ValueError('Перекладач повернув порожню репліку.')
-        if re.search(r'<spk:|<think>|\*\*Мовець', value['text']):
+        text = _SPEAKER_HEADER.sub('', _LEADING_REASONING.sub('', text, count=1)).strip()
+        if not text:
+            raise ValueError('Перекладач повернув порожню репліку.')
+        if re.search(r'<spk:|<think>|\*\*Мовець', text):
             raise ValueError('Перекладач додав сторонню розмітку.')
-    return [value['text'].strip() for value in values]
+        translations.append(text)
+    return translations
 
 
 def translation_response_format(batch):
