@@ -2,7 +2,7 @@
 // late parts without gaps, and notices when the browser pauses the audio.
 const assert = require('node:assert/strict');
 const page = require('node:fs').readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/templates/chat.html'),'utf8');
-const start=page.indexOf('    async speakTranscription(msg) {');
+const start=page.indexOf('    recordingForMessage(msg, index) {');
 const end=page.indexOf('    _wavBlob(parts, rate) {',start);
 const methods=Function('return ({'+page.slice(start,end)+page.slice(end,page.indexOf('    downloadTranscriptionMeta(msg) {'))+'})')();
 let ctx, starts=[];
@@ -56,7 +56,7 @@ const first=(async()=>{
     assert.equal(app._speechSessions.m1,undefined,'the session ends after the last part');
     assert.equal(ctx.state,'closed'); assert.equal(app.speechPlayback.m1,undefined);
     // Playing the full recording stops the live playback.
-    assert(page.includes('@play="stopSpeech(msg)"'));
+    assert(page.includes('@play="stopSpeech(recording)"'));
     assert.equal(app.speechClock(125.7),'2:05');
     console.log('PASS: live speech playback outlives synthesis, holds for late parts, detects browser pauses');
 })().catch(error=>{console.error(error);process.exitCode=1;});
@@ -92,6 +92,26 @@ first.then(async()=>{
     await app2.openDub(msg2,'video',true);
     assert.equal(clicked.href,mediaUrl); assert.equal(clicked.download,'dub-video.mp4');
     assert.equal(JSON.parse(requested.options.body).download,true);
+    const transcript={id:'m3', _transcription:true, _transcriptionMeta:{audio_id:'c'.repeat(32)}};
+    const oldSummary={id:'m4',role:'assistant',content:'### Постобробка транскрипції\n\nРезюме'};
+    const summary={id:'m5',_postprocessFor:transcript.id};
+    app2.messages=[transcript,oldSummary,summary];
+    app2.currentChatId='chat';
+    app2.getChatSession=()=>({messages:app2.messages});
+    assert.equal(app2.recordingForMessage(oldSummary,1),transcript);
+    assert.equal(app2.recordingForMessage(summary,2),transcript);
+    const root='/v1/audio/speech/transcription/dub/'+transcript._transcriptionMeta.audio_id;
+    global.fetch=async(url,options)=>{
+        assert.equal(options.headers.Authorization,'Bearer k');
+        if (url===root) return Response.json({dub:{video_url:root+'/video', audio_url:root+'/audio', seconds:5}});
+        assert.equal(url,root+'/audio/access');
+        return Response.json({url:'/v1/audio/transcription-media/'+transcript._transcriptionMeta.audio_id+'/audio?token=scoped'});
+    };
+    await app2.restoreKeptDub(transcript);
+    assert.equal(app2.recordingForMessage(oldSummary,1)._transcriptionMeta.dub.video_url,root+'/video');
+    await app2.openDub(transcript,'audio',false,oldSummary.id);
+    assert.equal(app2.dubPreview[oldSummary.id].kind,'audio');
+    assert.equal(app2.dubPreview[transcript.id],undefined);
     assert(page.includes('controls preload="metadata"'));
     assert(page.includes('@click="dubTranscription(msg)"'));
     assert(page.includes('x-model="dubAuto"'));

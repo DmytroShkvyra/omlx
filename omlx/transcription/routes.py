@@ -4,6 +4,8 @@ from contextlib import aclosing
 import json
 from pathlib import Path
 import tempfile
+import wave
+from . import recordings
 from .diarization import DEFAULT_MAX_TOKENS, transcription_events
 from .recording_parts import join_recording_parts
 from .recordings import video_size as validate_video_size
@@ -206,6 +208,34 @@ async def dubbed_file(audio_id: str, kind: str):
     """Fork modification: the dubbing result of a transcription ('audio' WAV or 'video')."""
     from .media import file_response
     return file_response(audio_id, kind)
+
+
+@audio.router.get('/v1/audio/speech/transcription/dub/{audio_id}')
+def kept_dub(audio_id: str):
+    """Describe finished files independently of the dubbing response stream."""
+    try:
+        wav = recordings.dub_file(audio_id, 'audio')
+        if wav is None:
+            return {'dub': None}
+        video = recordings.dub_file(audio_id, 'video')
+        synced = recordings.dub_file(audio_id, 'synced')
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(410, detail=str(exc)) from exc
+    try:
+        with wave.open(str(wav), 'rb') as audio_file:
+            seconds = audio_file.getnframes() / audio_file.getframerate()
+    except (wave.Error, EOFError, FileNotFoundError):
+        return {'dub': None}
+    base = f'/v1/audio/speech/transcription/dub/{audio_id}'
+    return {'dub': {
+        'audio_url': base + '/audio',
+        'video_url': base + '/synced' if synced else base + '/video' if video else None,
+        'original_video_url': base + '/video' if synced and video else None,
+        'seconds': round(seconds, 1),
+        'synced': synced is not None,
+    }}
 
 
 @audio.router.post('/v1/audio/speech/transcription/dub/{audio_id}/{kind}/access')

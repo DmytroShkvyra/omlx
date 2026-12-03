@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import wave
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
@@ -51,6 +52,18 @@ class MediaTests(unittest.TestCase):
         access = self.access()
         self.assertNotIn('test-api-key', access['url'])
         self.assertEqual(self.client.get(access['url']).content, self.content)
+
+    def test_kept_dub_status_restores_ready_audio_and_video(self):
+        with wave.open(str(self.directory / f'{self.audio_id}.dub.wav'), 'wb') as wav:
+            wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            wav.writeframes(bytes(32000))
+        url = self.protected.removesuffix('/video')
+        self.assertEqual(self.client.get(url).status_code, 401)
+        result = self.client.get(url, headers={'Authorization': 'Bearer test-api-key'})
+        self.assertEqual(result.json(), {'dub': {
+            'audio_url': url + '/audio', 'video_url': url + '/video',
+            'original_video_url': None, 'seconds': 1.0, 'synced': False,
+        }})
 
     def test_missing_forged_expired_and_wrong_resource_tokens_are_rejected(self):
         url = self.access()['url']
