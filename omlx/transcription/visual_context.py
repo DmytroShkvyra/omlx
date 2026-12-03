@@ -11,7 +11,7 @@ import re
 import tempfile
 import unicodedata
 
-from .translation import translation_connection
+from .translation import PREFERRED_MODEL, translation_connection
 
 DEFAULT_VISION_MODEL = 'Qwen3.8-27B-MLX-8bit'
 MAX_IMAGE_BYTES = 900_000
@@ -129,7 +129,7 @@ async def vision_models():
         response = await client.get(base + '/models/status')
         response.raise_for_status()
         models = sorted({m['id'] for m in response.json()['models'] if m.get('model_type') == 'vlm'})
-    return {'models': models, 'default_model': DEFAULT_VISION_MODEL}
+    return {'models': models, 'default_model': PREFERRED_MODEL if PREFERRED_MODEL in models else DEFAULT_VISION_MODEL}
 
 
 class VisualContext:
@@ -229,8 +229,8 @@ class VisualContext:
             response = await client.post(base + '/chat/completions', json={
                 'model': self.model, 'messages': [{'role': 'system', 'content': prompt},
                                                 {'role': 'user', 'content': content}],
-                'temperature': 0, 'max_tokens': 3072,
-                'chat_template_kwargs': {'enable_thinking': False}})
+                'temperature': 0, 'max_tokens': 8192,
+                'reasoning_effort': 'none'})
             response.raise_for_status()
             choice = response.json()['choices'][0]
             if choice.get('finish_reason') != 'stop':

@@ -126,7 +126,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
                                translation_model=None, translation_context='', visual=None, video_path=None,
                                speaker_session=None, sounds=False, styles=False, raw_tags=False,
                                nonverbal=False, mark_donor=None, store_audio=False,
-                               windowed_saa=False):
+                               windowed_saa=False, part_count=1):
     from omlx.api import audio_routes as audio
     raw = []
     # sounds/styles ask the model for event/style tokens (styles are also
@@ -323,7 +323,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             try:
                 from .recordings import store, video
                 import asyncio as _asyncio
-                audio_id = await _asyncio.to_thread(store, path)
+                audio_id = await _asyncio.to_thread(store, path, keep_audio_source=part_count > 1 and path.endswith('.flac'))
                 kept_video = video(audio_id) is not None
             except Exception as exc:
                 yield audio._sse_event({'type': 'transcript.status',
@@ -331,6 +331,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
         yield audio._sse_event({
             'type': 'transcript.text.done',
             **({'audio_id': audio_id, 'has_video': kept_video} if audio_id else {}),
+            **({'part_count': part_count} if part_count > 1 else {}),
             'text': final_text,
             'raw_text': text,
             # TTS metadata: original-language model output with every speaker and

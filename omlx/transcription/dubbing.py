@@ -324,7 +324,7 @@ async def dub_parts(stt_engine, tts_engine, recording, meta, use_translation=Fal
         yield ('track', np.clip(track, -1, 1), rate, stats)
 
 
-def export(track, sample_rate, audio_id):
+def export(track, sample_rate, audio_id, video_size=0):
     """Write <id>.dub.wav and, when the original video is kept, <id>.dub.<ext> with
     this track instead of the original sound. Returns {'audio': path, 'video': path|None}."""
     import soundfile as sf
@@ -341,11 +341,12 @@ def export(track, sample_rate, audio_id):
     ffmpeg = recordings.tool('ffmpeg')
     if ffmpeg is None:
         raise RuntimeError('FFmpeg не знайдено: не можу зібрати відео.')
-    suffix = source.suffix.lower() if source.suffix.lower() in ('.mp4', '.mov', '.m4v') else '.mp4'
+    suffix = source.suffix.lower() if not video_size and source.suffix.lower() in ('.mp4', '.mov', '.m4v') else '.mp4'
     for ext in dict.fromkeys([suffix, '.mkv']):
         target = folder / f'{audio_id}.dub{ext}'
         command = [ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', str(source), '-i', str(wav),
-                   '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k']
+                   '-map', '0:v:0', '-map', '1:a:0', *recordings.video_encoder_options(video_size),
+                   '-c:a', 'aac', '-b:a', '160k']
         if ext != '.mkv':
             command += ['-movflags', '+faststart']
         result = subprocess.run(command + [str(target)], capture_output=True, timeout=1800)

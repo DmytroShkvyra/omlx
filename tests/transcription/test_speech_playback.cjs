@@ -94,7 +94,6 @@ first.then(async()=>{
     assert.equal(JSON.parse(requested.options.body).download,true);
     assert(page.includes('controls preload="metadata"'));
     assert(page.includes('@click="dubTranscription(msg)"'));
-    assert(page.includes('this.dubAuto && translate && isVideo'),'a translated video is dubbed right after its transcript');
     assert(page.includes('x-model="dubAuto"'));
     console.log('PASS: dubbing request, result kept with the message, files fetched with the API key');
 }).catch(error=>{console.error(error);process.exitCode=1;});

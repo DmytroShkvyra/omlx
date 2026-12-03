@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fork modification: authenticated meeting API routes."""
+from contextlib import aclosing
 import json
 from pathlib import Path
 import tempfile
 from .diarization import DEFAULT_MAX_TOKENS, transcription_events
+from .recording_parts import join_recording_parts
+from .recordings import video_size as validate_video_size
 from .runtime import is_nemotron_model, runtime_directory
 
 # Register before omlx.server imports and mounts the audio router, so the
@@ -57,6 +60,8 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                   frame_selection: str = Form('uniform', max_length=32),
                   visual_frames: str = Form('[]', max_length=30_000_000),
                   visual_images: list[UploadFile] = File(None),
+                  recording_parts: list[UploadFile] = File(None),
+                  video_size: int = Form(0),
                   speaker_labels: str = Form('{}', max_length=4000),
                   max_tokens: int = Form(DEFAULT_MAX_TOKENS, gt=0, le=65536)):
     resolved = audio._resolve_model(model)
@@ -73,6 +78,8 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
     uploads = runtime_directory('uploads')
     uploads.mkdir(parents=True, exist_ok=True)
     path = None
+    directory = None
+    files = [file, *(recording_parts or [])]
     is_diarize = str(diarize).lower() in ("true", "1", "yes")
     is_translate = str(translate).lower() in ("true", "1", "yes")
     is_nonverbal = str(nonverbal).lower() in ("true", "1", "yes")  # legacy: sounds + styles
@@ -81,7 +88,12 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
              'raw_tags': str(raw_tags).lower() in ("true", "1", "yes")}
     target_lang = (target_language or "Ukrainian").strip()
     visual = None
+    frames = []
     try:
+        try:
+            validate_video_size(video_size)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
         if visual_enabled:
             from .visual_context import VisualContext
             frames, labels = json.loads(visual_frames), json.loads(speaker_labels)
@@ -98,25 +110,57 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                     images.append('data:image/jpeg;base64,' + base64.b64encode(data).decode())
                 frames = [{**frame, 'images': [images[i] for i in frame['images']
                            if type(i) is int and 0 <= i < len(images)]} for frame in frames]
-            if is_video or frames:
+            if is_video or frames or recording_parts:
                 visual = VisualContext(vision_model, frames, labels, frame_selection=frame_selection)
-        # Stream to disk rather than allocating another 2 GB upload buffer.
-        with tempfile.NamedTemporaryFile(dir=uploads, suffix=suffix, delete=False) as destination:
-            path = destination.name
-            size = 0
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > audio._max_audio_upload_bytes():
-                    raise HTTPException(413, detail='Файл перевищує ліміт аудіозавантаження.')
-                destination.write(chunk)
-        if not size:
-            raise HTTPException(400, detail='Порожній аудіофайл.')
+        if recording_parts:
+            directory = tempfile.TemporaryDirectory(dir=uploads)
+        paths = []
+        remaining = audio._max_audio_upload_bytes()
+        for index, upload in enumerate(files, 1):
+            extension = suffix if directory is None else Path(upload.filename or '').suffix
+            with tempfile.NamedTemporaryFile(dir=directory.name if directory else uploads,
+                                             suffix=extension, delete=False) as destination:
+                paths.append(Path(destination.name))
+                if directory is None:
+                    path = destination.name
+                size = 0
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise HTTPException(413, detail='Запис перевищує ліміт аудіозавантаження.')
+                    destination.write(chunk)
+                if not size:
+                    raise HTTPException(400, detail=f'Фрагмент {index} порожній.')
+
+        async def prepared_events(workspace):
+            try:
+                source = paths[0]
+                video = is_video
+                if workspace:
+                    yield audio._sse_event({'type': 'transcript.status', 'message': 'Об’єдную фрагменти запису…'})
+                    try:
+                        source = await join_recording_parts(paths, Path(workspace.name), video_size)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        yield audio._sse_event({'type': 'error', 'error': {'message': str(exc)}})
+                        return
+                    video = source.suffix == '.mp4'
+                context = visual if video or frames else None
+                async with aclosing(transcription_events(
+                    engine, str(source), resolved, max_tokens, language, prompt,
+                    diarize=is_diarize, translate=is_translate, target_language=target_lang,
+                    translation_model=translation_model, translation_context=translation_context,
+                    visual=context, video_path=str(source) if context is not None and video else None,
+                    **marks, store_audio=True, windowed_saa=True, part_count=len(paths),
+                )) as events:
+                    async for event in events:
+                        yield event
+            finally:
+                if workspace:
+                    workspace.cleanup()
+
+        events = prepared_events(directory)
         if stream:
-            events = transcription_events(engine, path, resolved, max_tokens, language, prompt,
-                                          diarize=is_diarize, translate=is_translate, target_language=target_lang,
-                                          translation_model=translation_model, translation_context=translation_context,
-                                          visual=visual, video_path=path if visual is not None and is_video else None,
-                                          **marks, store_audio=True, windowed_saa=True)
             first = await events.__anext__()
             # ASR, visual analysis and translation can be silent for minutes.
             # Keep the HTTPS proxy/client connection alive during those awaits.
@@ -127,20 +171,18 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                 media_type='text/event-stream',
                 headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-cache'})
             path = None  # The generator owns and cleans up the uploaded file.
+            directory = None
             return response
         # Consume the same checked generator for JSON: neither API mode may
         # silently report a token-limited partial transcript as complete.
         result = None
-        async for event in transcription_events(engine, path, resolved, max_tokens, language, prompt,
-                                               diarize=is_diarize, translate=is_translate, target_language=target_lang,
-                                               translation_model=translation_model, translation_context=translation_context,
-                                               visual=visual, video_path=path if visual is not None and is_video else None,
-                                               **marks, store_audio=True, windowed_saa=True):
-            payload = json.loads(event.removeprefix('data: '))
-            if payload['type'] == 'error':
-                raise HTTPException(500, detail=payload['error']['message'])
-            if payload['type'] == 'transcript.text.done':
-                result = payload
+        async with aclosing(events):
+            async for event in events:
+                payload = json.loads(event.removeprefix('data: '))
+                if payload['type'] == 'error':
+                    raise HTTPException(500, detail=payload['error']['message'])
+                if payload['type'] == 'transcript.text.done':
+                    result = payload
         if result is None:
             raise HTTPException(500, detail='Обробка завершилася без результату.')
         result.pop('type')
@@ -151,7 +193,10 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
         raise HTTPException(500, detail=str(exc)) from exc
     finally:
         audio._cleanup_tempfile(path)
-        await file.close()
+        if directory:
+            directory.cleanup()
+        for upload in files:
+            await upload.close()
         for image in visual_images or []:
             await image.close()
 
@@ -184,6 +229,7 @@ async def lipsync_dub(request: Request, payload: dict = Body(...)):
         if original is None or wav is None or recordings.video(audio_id) is None:
             raise ValueError('Спочатку створіть дубляж збереженого відео.')
         spans = speech_spans(payload.get('spans'))
+        size = validate_video_size(payload.get('video_size', 0))
         runtime()
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
@@ -194,10 +240,10 @@ async def lipsync_dub(request: Request, payload: dict = Body(...)):
 
     async def lines():
         try:
-            async for event in postprocess(audio_id, spans, request):
+            async for event in postprocess(audio_id, spans, request, size):
                 if event['type'] == 'lipsync':
                     event = {'type': 'dub', 'seconds': round(seconds, 1),
-                             'stats': {'speech_spans': spans, 'lipsync': event['stats']},
+                             'stats': {'speech_spans': spans, 'lipsync': event['stats']}, 'video_size': size,
                              'audio_url': base + '/audio', 'video_url': event['video_url'],
                              'video_name': event['video_name'], 'original_video_url': base + '/video',
                              'original_video_name': original.name}
@@ -232,6 +278,7 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
     if type(verify_speech) is not bool:
         raise HTTPException(400, detail='verify_speech має бути true або false.')
     try:
+        size = validate_video_size(payload.get('video_size', 0))
         recording = recordings.path(payload.get('audio_id'))
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
@@ -325,21 +372,21 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
                     yield json.dumps({'type': 'progress', 'message': 'Збираю відео з новою доріжкою…'},
                                      ensure_ascii=False) + '\n'
                     import asyncio as _asyncio
-                    files = await _asyncio.to_thread(export, track, rate, audio_id)
+                    files = await _asyncio.to_thread(export, track, rate, audio_id, size)
                     base = f'/v1/audio/speech/transcription/dub/{audio_id}'
                     yield json.dumps({'type': 'dub', 'seconds': round(len(track) / rate, 1), 'stats': stats,
-                                      'audio_url': base + '/audio',
+                                      'audio_url': base + '/audio', 'video_size': size,
                                       'video_url': base + '/video' if files['video'] else None,
                                       'video_name': files['video'].name if files['video'] else None},
                                      ensure_ascii=False) + '\n'
                 if lipsync:
                     from .lipsync import postprocess
                     try:
-                        async for event in postprocess(audio_id, stats.get('speech_spans'), request):
+                        async for event in postprocess(audio_id, stats.get('speech_spans'), request, size):
                             if event['type'] == 'lipsync':
                                 event = {'type': 'dub', 'seconds': round(len(track) / rate, 1),
                                          'stats': {**stats, 'lipsync': event['stats']},
-                                         'audio_url': base + '/audio',
+                                         'audio_url': base + '/audio', 'video_size': size,
                                          'original_video_url': base + '/video',
                                          'original_video_name': files['video'].name,
                                          'video_url': event['video_url'], 'video_name': event['video_name']}

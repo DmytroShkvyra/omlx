@@ -24,7 +24,7 @@ async function send(app){
             annotations:[{text:'Так',marks:[{tag:'<ev:laughter>',word:1}],spans:[]}]})+'\n\n');
     };
     const file=new File(['fixture'],'test.wav',{type:'audio/wav'});
-    app.uploadAudio={file,filename:file.name,size:file.size};
+    app.uploadAudio=[{file,filename:file.name,size:file.size}];
     await app.sendTranscriptionMessage();
     return request;
 }

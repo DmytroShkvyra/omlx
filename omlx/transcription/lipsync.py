@@ -86,7 +86,7 @@ async def _stop(process):
         await process.wait()
 
 
-async def postprocess(audio_id, spans, request=None):
+async def postprocess(audio_id, spans, request=None, video_size=0):
     """Yield progress/result events; cancellation terminates the worker and FFmpeg.
 
 The normal dubbed video stays available if inference fails. Publication of
@@ -186,7 +186,8 @@ the separate synced file is atomic and happens only after successful muxing.
             try:
                 process = await asyncio.create_subprocess_exec(recordings.tool('ffmpeg'), '-nostdin', '-v',
                     'error', '-y', '-i', str(silent), '-i', str(wav), '-map', '0:v:0', '-map', '1:a:0',
-                    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(target),
+                    *recordings.video_encoder_options(video_size),
+                    '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(target),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                     start_new_session=True)
                 while process.returncode is None:

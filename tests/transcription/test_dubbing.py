@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dubbing: word timing, phrase planning, fitting and export (models stubbed)."""
+import asyncio
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from omlx.transcription.dubbing import (dub_parts, export, merge_phrases, plan_p
                                         timed_words, wsola)
 from omlx.transcription.voice_synthesis import synthesize_parts
 from omlx.transcription.nonverbal import annotate
+from omlx.transcription.recording_parts import join_recording_parts
 from tests.transcription.test_microphone_diarization import ARTIFACTS
 from tests.transcription.test_voice_synthesis import FakeSTT, FakeTTS, runs
 
@@ -189,6 +191,33 @@ class FitTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ExportTests(unittest.TestCase):
+    @unittest.skipUnless(recordings.tool('ffmpeg') and recordings.tool('ffprobe'), 'needs ffmpeg and ffprobe')
+    def test_mixed_fragments_share_one_ordered_video_with_selected_size(self):
+        ffmpeg = recordings.tool('ffmpeg')
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
+            root = Path(folder)
+            audio, video = root / 'first.wav', root / 'second.mp4'
+            subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'sine=f=400:d=1', str(audio)], check=True)
+            subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=960x540:d=1',
+                            '-f', 'lavfi', '-i', 'sine=f=800:d=1', '-c:v', 'libx264', '-c:a', 'aac', str(video)],
+                           check=True)
+            output = asyncio.run(join_recording_parts([video, audio], root, 480))
+            geometry = subprocess.check_output([recordings.tool('ffprobe'), '-v', 'error', '-select_streams', 'v:0',
+                                                '-show_entries', 'stream=width,height', '-of', 'csv=p=0',
+                                                str(output)], text=True).strip()
+            self.assertEqual(geometry, '852,480')
+            pictures = [subprocess.check_output([ffmpeg, '-v', 'error', '-ss', timestamp, '-i', str(output),
+                                                  '-frames:v', '1', '-vf', 'scale=1:1', '-pix_fmt', 'rgb24',
+                                                  '-f', 'rawvideo', 'pipe:1']) for timestamp in ('0.5', '1.5')]
+            self.assertGreater(pictures[0][0], 200)
+            self.assertEqual(pictures[1], b'\0\0\0')
+            pcm = subprocess.check_output([ffmpeg, '-v', 'error', '-i', str(output), '-map', '0:a:0',
+                                           '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'])
+            samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
+            frequencies = [np.abs(np.fft.rfft(samples[start:start + 4000])).argmax() * 4
+                           for start in (4000, 20000)]
+            self.assertEqual(frequencies, [800, 400])
+
     @unittest.skipUnless(recordings.tool('ffmpeg'), 'needs ffmpeg')
     def test_video_is_kept_with_the_complete_dub_even_when_audio_runs_longer(self):
         ffmpeg = recordings.tool('ffmpeg')

@@ -67,7 +67,7 @@ class RoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e['type'] for e in events], ['progress', 'dub', 'done'])
 
     async def test_enabled_pipeline_publishes_both_results_and_releases_tts_before_inference(self):
-        async def worker(audio_id, spans, request):
+        async def worker(audio_id, spans, request, video_size):
             self.assertEqual(spans, [[0.1, 0.8]])
             self.assertEqual(self.stt.sessions, 0, 'model engines are no longer pinned')
             yield {'type': 'lipsync', 'video_url': '/synced', 'video_name': 'synced.mp4', 'stats': {'synced': 25}}
@@ -98,7 +98,7 @@ class RoutesTests(unittest.IsolatedAsyncioTestCase):
         self.pool.get_engine.assert_not_called()
 
     async def test_retry_uses_kept_dub_without_speech_or_translation_models(self):
-        async def worker(audio_id, spans, request):
+        async def worker(audio_id, spans, request, video_size):
             self.assertEqual(spans, [[0.1, 0.8]])
             yield {'type': 'lipsync', 'video_url': '/synced', 'video_name': 'synced.mp4', 'stats': {'synced': 20}}
         with patch('omlx.transcription.recordings.dub_file', return_value=Path('/tmp/dub.wav')), \

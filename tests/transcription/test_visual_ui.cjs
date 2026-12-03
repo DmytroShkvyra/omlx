@@ -21,7 +21,7 @@ const make=()=>({...methods,currentModel:'Nemotron-3.5-Transcribe-30B-A4B-MLX',c
     let app=make();
     app.videoFrameSelection='keyframes';
     const file=new File(['video'],'meeting.mp4',{type:'video/mp4'});
-    app.uploadAudio={file,filename:file.name};await app.sendTranscriptionMessage();
+    app.uploadAudio=[{file,filename:file.name}];await app.sendTranscriptionMessage();
     assert.equal(url,'/v1/audio/transcriptions/diarize');assert.equal(form.get('visual_enabled'),'true');
     assert.equal(form.get('vision_model'),'selected-vlm');assert.equal(form.get('translation_context'),'Initial glossary');
     assert.equal(form.get('frame_selection'),'keyframes');
@@ -38,14 +38,14 @@ const make=()=>({...methods,currentModel:'Nemotron-3.5-Transcribe-30B-A4B-MLX',c
     app.visualSpeakerLabels={0:'Андрій'};app.sendVisualLabels();app.visualSpeakerLabels={0:'Нове ім’я'};app.sendVisualLabels();
     assert.equal(legacy.content,'**Нове ім’я:** Hello');
     app=make();const audio=new File(['audio'],'sound.wav',{type:'audio/wav'});
-    app.uploadAudio={file:audio,filename:audio.name};await app.sendTranscriptionMessage();
+    app.uploadAudio=[{file:audio,filename:audio.name}];await app.sendTranscriptionMessage();
     assert.equal(form.has('visual_enabled'),false,'Audio-only input stays on old pipeline even with visual toggle checked');
-    app=make();app.videoFrameSelection='changes';app.uploadAudio={file,filename:file.name};await app.sendTranscriptionMessage();
+    app=make();app.videoFrameSelection='changes';app.uploadAudio=[{file,filename:file.name}];await app.sendTranscriptionMessage();
     assert.equal(form.get('frame_selection'),'changes');
     assert(page.includes('За змістовними змінами'));
     assert(page.includes('autocomplete="off"'));
     app=make();app.visualFrames=[{time:null,images:['data:image/jpeg;base64,/9j/dGVzdA==']}];
-    app.uploadAudio={file:audio,filename:audio.name};await app.sendTranscriptionMessage();
+    app.uploadAudio=[{file:audio,filename:audio.name}];await app.sendTranscriptionMessage();
     assert.equal(form.get('visual_enabled'),'true');assert.equal(JSON.parse(form.get('visual_frames')).length,1);
     let stopped=false;app.visualScreen={media:{getTracks:()=>[{stop(){stopped=true;}}]},video:{srcObject:{}}};
     app.stopVisualScreen();assert(stopped);assert.equal(app.visualScreen,null);

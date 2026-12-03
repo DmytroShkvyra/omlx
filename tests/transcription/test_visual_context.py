@@ -134,7 +134,10 @@ class VisualTests(unittest.IsolatedAsyncioTestCase):
             state = VisualContext('chosen-vlm')
             value = await state.analyze({'time': 2, 'images': [JPEG]})
         self.assertFalse(value['people'][0]['active'])
-        self.assertEqual(client.post.await_args.kwargs['json']['model'], 'chosen-vlm')
+        request = client.post.await_args.kwargs['json']
+        self.assertEqual(request['model'], 'chosen-vlm')
+        self.assertEqual(request['reasoning_effort'], 'none')
+        self.assertEqual(request['max_tokens'], 8192)
 
     async def test_vlm_error_keeps_audio_usable(self):
         state = VisualContext()

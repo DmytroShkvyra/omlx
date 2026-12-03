@@ -16,7 +16,7 @@ from . import recordings
 router = APIRouter()
 TOKEN_SECONDS = 6 * 3600
 MEDIA_PREFIX = '/v1/audio/transcription-media'
-MEDIA_TYPES = {'.wav': 'audio/wav', '.mp4': 'video/mp4', '.m4v': 'video/mp4',
+MEDIA_TYPES = {'.wav': 'audio/wav', '.flac': 'audio/flac', '.mp4': 'video/mp4', '.m4v': 'video/mp4',
                '.mov': 'video/quicktime', '.mkv': 'video/x-matroska'}
 
 
@@ -27,10 +27,10 @@ def _serializer():
 
 
 def selected_file(audio_id, kind):
-    if kind not in ('audio', 'video', 'synced'):
+    if kind not in ('audio', 'video', 'synced', 'source'):
         raise HTTPException(404, detail='Невідомий тип файлу.')
     try:
-        found = recordings.dub_file(audio_id, kind)
+        found = recordings.source(audio_id) if kind == 'source' else recordings.dub_file(audio_id, kind)
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -40,14 +40,15 @@ def selected_file(audio_id, kind):
     return found
 
 
-def filename(audio_id, path):
-    return f'dub-{audio_id[:8]}{path.suffix.lower()}'
+def filename(audio_id, path, kind):
+    prefix = 'recording' if kind == 'source' else 'dub'
+    return f'{prefix}-{audio_id[:8]}{path.suffix.lower()}'
 
 
 def file_response(audio_id, kind, *, download=True):
     found = selected_file(audio_id, kind)
     return FileResponse(found, media_type=MEDIA_TYPES.get(found.suffix.lower(), 'application/octet-stream'),
-                        filename=filename(audio_id, found),
+                        filename=filename(audio_id, found, kind),
                         content_disposition_type='attachment' if download else 'inline',
                         headers={'Cache-Control': 'private, no-store',
                                  'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff'})
@@ -59,7 +60,7 @@ def issue_access(audio_id, kind, download=False):
     found = selected_file(audio_id, kind)
     token = _serializer().dumps({'audio_id': audio_id, 'kind': kind, 'download': download})
     return {'url': f'{MEDIA_PREFIX}/{audio_id}/{kind}?' + urlencode({'token': token}),
-            'filename': filename(audio_id, found), 'bytes': found.stat().st_size,
+            'filename': filename(audio_id, found, kind), 'bytes': found.stat().st_size,
             'expires_in': TOKEN_SECONDS}
 
 

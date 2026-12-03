@@ -17,6 +17,7 @@ PROJECT = Path(__file__).resolve().parent
 LANGUAGES = {'Ukrainian': 'uk', 'Polish': 'pl', 'English': 'en',
              'German': 'de', 'French': 'fr', 'Spanish': 'es'}
 DEFAULT_MODEL = 'mimo_9b'
+PREFERRED_MODEL = 'Inkling-2-Mini-oQ4e-mtp'
 MAX_CONTEXT_CHARS = 6000
 _language_build_lock = threading.Lock()
 logger = logging.getLogger(__name__)
@@ -62,7 +63,8 @@ async def available_translation_models():
             pass  # Other OpenAI-compatible servers may not expose status.
         ids = sorted({m['id'] for m in response.json()['data']
                       if types.get(m['id'], m.get('model_type', 'llm')) in ('llm', 'vlm')})
-    return {'models': ids, 'default_model': translation_options()[0]}
+    default = PREFERRED_MODEL if PREFERRED_MODEL in ids else translation_options()[0]
+    return {'models': ids, 'default_model': default}
 
 
 def validate_language(language):
@@ -251,7 +253,7 @@ async def translate_turns(turns, target_language, *, model=None, context='', dyn
                                 request_model, model, batch[0]['id'])
                 response = await client.post(base + '/chat/completions', json={
                     'model': request_model, 'messages': messages, 'temperature': 0,
-                    'max_tokens': 2048, 'chat_template_kwargs': {'enable_thinking': False},
+                    'max_tokens': 4096, 'reasoning_effort': 'none',
                     'response_format': translation_response_format(batch)})
                 response.raise_for_status()
                 try:

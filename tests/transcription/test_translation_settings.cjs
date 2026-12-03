@@ -34,7 +34,7 @@ const make=()=>({...methods,currentModel:'Nemotron-3.5-Transcribe-30B-A4B-MLX',
         return new Response('data: '+JSON.stringify({type:'transcript.text.done',text:'Translated'})+'\n\n');
     };
     const file=new File(['fixture'],'test.wav',{type:'audio/wav'});
-    app.uploadAudio={file,filename:file.name,size:file.size};
+    app.uploadAudio=[{file,filename:file.name,size:file.size}];
     const pending=app.sendTranscriptionMessage();
     app.translationModel='changed';app.translationContext='changed';
     await pending;
@@ -44,13 +44,40 @@ const make=()=>({...methods,currentModel:'Nemotron-3.5-Transcribe-30B-A4B-MLX',
     assert.equal(request.form.get('target_language'),'Polish');
     assert.equal(request.form.has('visual_enabled'),false,'Audio-only request must remain unchanged');
     assert.equal(app.chats.test.messages.at(-1).content,'Translated');
+    const second = new File(['more'],'continued.mp4',{type:'video/mp4'});
+    app.uploadAudio = [{file, filename:file.name, size:file.size}, {file:second, filename:second.name, size:second.size}];
+    app.videoOutputSize = 720;
+    app.postprocessInstruction = 'Випиши рішення.';
+    app.postprocessModel = 'Inkling-2-Mini-oQ4e-mtp';
+    app.dubAuto = true;
+    let dub, summary;
+    app.dubTranscription = (message, chatId, lipsyncOnly, size) => { dub = {message, size}; };
+    global.fetch = async (url, options) => {
+        if (url === '/v1/chat/completions') {
+            summary = JSON.parse(options.body);
+            return new Response('data: {"choices":[{"delta":{"content":"Рішення"},"finish_reason":"stop"}]}\n\n');
+        }
+        request = {url, form:options.body};
+        return new Response('data: ' + JSON.stringify({type:'transcript.text.done', text:'Усі фрагменти', model_text:'source',
+            audio_id:'recording', part_count:2, has_video:true, annotations:[], translation_annotations:[]}) + '\n\n');
+    };
+    await app.sendTranscriptionMessage();
+    assert.equal(request.form.get('file').name, 'test.wav');
+    assert.deepEqual(request.form.getAll('recording_parts').map(part => part.name), ['continued.mp4']);
+    assert.equal(request.form.get('video_size'), '720');
+    assert.equal(dub.size, 720);
+    assert.equal(dub.message._transcriptionMeta.part_count, 2);
+    assert.equal(summary.model, 'Inkling-2-Mini-oQ4e-mtp');
+    assert.match(summary.messages[0].content, /^Випиши рішення/);
+    assert.equal(JSON.parse(summary.messages[1].content).transcript, 'Усі фрагменти');
+    assert.equal(app.chats.test.messages.at(-1).content, '### Постобробка транскрипції\n\nРішення');
     const modelError = 'Model \'Nemotron\' not found.';
     for (const [payload, message] of [
         [{error: {message: modelError}}, modelError],
         [{detail: 'Not Found'}, 'chat.error.asr_not_available'],
     ]) {
         global.fetch=async()=>Response.json(payload,{status:404});
-        restored.uploadAudio={file,filename:file.name,size:file.size};
+        restored.uploadAudio=[{file,filename:file.name,size:file.size}];
         await restored.sendTranscriptionMessage();
         assert.equal(restored.chats.test.messages.at(-1).content,'Error: '+message);
     }

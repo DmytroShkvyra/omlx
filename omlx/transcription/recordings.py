@@ -24,6 +24,7 @@ MAX_RECORDINGS = 50
 MAX_VIDEOS = 5
 MAX_SPEECH_CACHES = 10   # synthesised pieces kept for re-speaking and dubbing
 MAX_AGE_DAYS = 14
+VIDEO_SIZES = {0: None, 480: (854, 480), 720: (1280, 720), 1080: (1920, 1080)}
 _ID = re.compile(r'^[0-9a-f]{32}$')
 
 
@@ -56,6 +57,24 @@ def _prune(directory):
 def tool(name):
     return shutil.which(name) or next(
         (p for p in (f'/opt/homebrew/bin/{name}', f'/usr/local/bin/{name}') if os.path.exists(p)), None)
+
+
+def video_size(value):
+    """Validate the requested video resolution, where zero keeps the source."""
+    if type(value) is not int or value not in VIDEO_SIZES:
+        raise ValueError('Виберіть оригінальний розмір, 480p, 720p або 1080p.')
+    return value
+
+
+def video_encoder_options(size):
+    """Select stream copy or proportional downscaling with browser-compatible H.264."""
+    if not size:
+        return ['-c:v', 'copy']
+    width, height = VIDEO_SIZES[size]
+    scale = (f"scale=w='min(iw,if(gte(dar,1),{width},{height}))':"
+             f"h='min(ih,if(gte(dar,1),{height},{width}))':"
+             "force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1")
+    return ['-vf', scale, '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p']
 
 
 def video_container(source):
@@ -99,7 +118,7 @@ def _keep_video(source, directory, audio_id):
         shutil.copy2(source, target)
 
 
-def store(source, move=False):
+def store(source, move=False, keep_audio_source=False):
     """Copy (or convert) source audio to a kept 16 kHz mono WAV; return its id."""
     directory = _directory()
     audio_id = uuid.uuid4().hex
@@ -115,6 +134,8 @@ def store(source, move=False):
                         '-ar', '16000', '-c:a', 'pcm_s16le', str(target)], check=True, timeout=600)
         try:
             _keep_video(source, directory, audio_id)
+            if keep_audio_source:
+                os.link(source, directory / f'{audio_id}.source.flac')
         except OSError:
             pass  # dubbing then gives the audio track only
     _prune(directory)
@@ -135,6 +156,15 @@ def video(audio_id):
     """The kept original video of a recording, or None."""
     path(audio_id)
     return next(iter(sorted(_directory().glob(f'{audio_id}.video.*'))), None)
+
+
+def source(audio_id):
+    """Return the kept source video or original joined audio when available."""
+    original = video(audio_id)
+    if original:
+        return original
+    kept = _directory() / f'{audio_id}.source.flac'
+    return kept if kept.is_file() else path(audio_id)
 
 
 def dub_file(audio_id, kind):

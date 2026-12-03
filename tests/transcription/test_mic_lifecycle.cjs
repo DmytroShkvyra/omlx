@@ -5,7 +5,8 @@ const page = require('node:fs').readFileSync(require('node:path').join(__dirname
 const a=page.indexOf('    async startMicTranscription()'),b=page.indexOf('    formatRecordingTime(secs)',a);
 const m=page.indexOf('    markOptions()'),n=page.indexOf('    async loadTranslationModels()',m);
 const tm=page.indexOf('    transcriptionMeta(data'),tn=page.indexOf('    renderSpeakerTurns(segments, labels)',tm);
-const methods=Function('return ({'+page.slice(a,b)+page.slice(m,n)+page.slice(tm,tn)+'})')();
+const pp=page.indexOf('    recordingPostprocessOptions()'), pe=page.indexOf('    async sendTranscriptionMessage()',pp);
+const methods=Function('return ({'+page.slice(a,b)+page.slice(m,n)+page.slice(tm,tn)+page.slice(pp,pe)+'})')();
 // Use the actual shipped Alpine runtime. Plain-object mocks missed this bug.
 const alpineSource = fs.readFileSync(require('node:path').join(__dirname,'../../apps/omlx-web/omlx_web/static/js/alpine.min.js'), 'utf8');
 const sandbox = {window:{Element:class{}}, document:{addEventListener(){},createElement(){return{};}},
@@ -47,7 +48,7 @@ function fixture({hangingModule=false,diarize=false,translate=false,visual=false
    visualEnabled:visual,visualScreen:visual?{}:null,visualFrames:[],visionModel:'chosen-vlm',
    _startVisualSampling(s){s.visualSampleStarted=true;},_stopVisualSampling(s){s.visualSampleStarted=false;},
    acceptVisualResult(v){this.visualResult=v;},
-   currentModel:model || ((diarize || translate || visual) ? 'Nemotron-3.5-Transcribe-30B-A4B-MLX' : 'Qwen3-ASR'),currentChatId:'chat',uploadAudio:null,counter:0,
+   currentModel:model || ((diarize || translate || visual) ? 'Nemotron-3.5-Transcribe-30B-A4B-MLX' : 'Qwen3-ASR'),currentChatId:'chat',uploadAudio:[],counter:0,
    streams:{chat:{isStreaming:false}},chats:{chat:{messages:[],model:'Nemotron-3.5-Transcribe-30B-A4B-MLX'}},
    micActive(){return this.micSession!==null;},isCurrentChatStreaming(){return this.streams.chat.isStreaming;},
    resolveGatewayModelId:x=>x,getChatSession(){return this.chats.chat;},getStreamSession(){return this.streams.chat;},
