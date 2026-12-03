@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -22,8 +23,10 @@ def run(*args, **kwargs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--donor', type=Path, required=True,
-                        help='Installed oMLX 0.7.3 app supplying Python, MLX and compiled assets')
-    parser.add_argument('--sdk', type=Path, required=True)
+                        help='oMLX app supplying Python, MLX and compiled assets')
+    parser.add_argument('--sdk', type=Path)
+    parser.add_argument('--native-app', type=Path, help='Swift app already built by Xcode')
+    parser.add_argument('--app-only', action='store_true', help='Skip creating the installer disk image')
     parser.add_argument('--skip-compile', action='store_true')
     parser.add_argument('--output', type=Path, default=ROOT/'dist/meeting-workbench')
     # A stable identity keeps the app's designated requirement unchanged across
@@ -47,25 +50,36 @@ def main():
         sign_flags += ['--keychain', keychain]
     donor = args.donor.expanduser().resolve()
     donor_info = plistlib.loads((donor/'Contents/Info.plist').read_bytes())
-    if donor_info.get('CFBundleShortVersionString') != '0.7.3':
-        parser.error('Use a 0.7.3 donor to match this fork and its MLX ABI.')
+    python_layer = Path('Python/framework-mlx-base/lib/python3.11/site-packages')
+    donor_packages = donor/'Contents/Resources'/python_layer
+    mlx_version = re.search(r'^\s+"mlx==([^"]+)"', (ROOT/'pyproject.toml').read_text(), re.M).group(1)
+    if not (donor_packages/f'mlx-{mlx_version}.dist-info').is_dir():
+        parser.error(f'The donor must contain MLX {mlx_version} to match the native kernel ABI.')
+    version = re.search(r'^__version__\s*=\s*"([^"]+)"', (ROOT/'omlx/_version.py').read_text(), re.M).group(1)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    state = ROOT/'.artifacts/native-build'
-    state.mkdir(parents=True, exist_ok=True)
-    flags = ['--package-path', str(MAC), '--cache-path', str(state/'cache'),
-             '--config-path', str(state/'config'), '--security-path', str(state/'security'),
-             '--sdk', str(args.sdk), '-c', 'release', '-j', '2']
-    if not args.skip_compile:
-        print('Compiling the native Swift shell…', flush=True)
-        run('/usr/bin/swift', 'build', *flags)
-    binpath = Path(subprocess.check_output(['/usr/bin/swift', 'build', *flags, '--show-bin-path'],
-                                          text=True).strip())
-    binary = binpath/'oMLXMeeting'
+    if args.native_app:
+        native = args.native_app.resolve()/'Contents'
+        native_info = plistlib.loads((native/'Info.plist').read_bytes())
+        binary = native/'MacOS'/native_info['CFBundleExecutable']
+    else:
+        if args.sdk is None:
+            parser.error('--sdk is required for SwiftPM builds.')
+        state = ROOT/'.artifacts/native-build'
+        state.mkdir(parents=True, exist_ok=True)
+        flags = ['--package-path', str(MAC), '--cache-path', str(state/'cache'),
+                 '--config-path', str(state/'config'), '--security-path', str(state/'security'),
+                 '--sdk', str(args.sdk), '-c', 'release', '-j', '2']
+        if not args.skip_compile:
+            print('Compiling the native Swift shell…', flush=True)
+            run('/usr/bin/swift', 'build', *flags)
+        binpath = Path(subprocess.check_output(['/usr/bin/swift', 'build', *flags, '--show-bin-path'],
+                                              text=True).strip())
+        binary = binpath/'oMLXMeeting'
     if not binary.is_file():
         parser.error('Native executable is missing; compile before packaging.')
     app = output/'oMLX Meeting Workbench.app'
-    dmg = output/'oMLX-Meeting-Workbench-0.7.3-arm64.dmg'
+    dmg = output/f'oMLX-Meeting-Workbench-{version}-arm64.dmg'
     with tempfile.TemporaryDirectory(prefix='stage-', dir=output) as folder:
         stage = Path(folder)
         staged_app = stage/app.name
@@ -80,23 +94,32 @@ def main():
         info.update(CFBundleIdentifier='io.github.dmytroshkvyra.omlx-meeting',
                     CFBundleExecutable='oMLXMeeting', CFBundleName='oMLX Meeting Workbench',
                     CFBundleDisplayName='oMLX Meeting Workbench',
-                    CFBundleShortVersionString='0.7.3', CFBundleVersion='20261110.1',
+                    CFBundleShortVersionString=version,
                     OMLXDistributionFlavor='meeting',
                     NSMicrophoneUsageDescription='Record your microphone for meeting transcription and voice input.')
         info['CFBundleURLTypes'] = [{'CFBundleURLName': info['CFBundleIdentifier']+'.url',
                                     'CFBundleURLSchemes': ['omlxmeeting']}]
         (contents/'Info.plist').write_bytes(plistlib.dumps(info))
+        if args.native_app:
+            run('/usr/bin/ditto', native/'Resources', resources)
         for source, destination in [(ROOT/'omlx', resources/'omlx'),
                 (ROOT/'apps/omlx-web/omlx_web', resources/'omlx_web')]:
             # Preserve matching donor native kernels, while replacing Python/UI
-            # source. Matching 0.7.3 runtime keeps the compiled MLX ABI unchanged.
+            # source. The donor and the source require the same MLX ABI version.
             run('/usr/bin/rsync', '-a', '--delete', '--exclude=__pycache__', '--exclude=*.pyc',
                 '--exclude=*.so', '--exclude=*.dylib', '--exclude=*.metallib',
                 '--exclude=csrc', '--exclude=include', str(source)+'/', str(destination)+'/')
-        run(sys.executable, resources/'omlx/custom_kernels/bitplane/install.py',
-            '--site-packages', resources/'Python/framework-mlx-base/lib/python3.11/site-packages')
-        for bundle in binpath.glob('*.bundle'):
-            shutil.copytree(bundle, resources/bundle.name, dirs_exist_ok=True)
+        packages = resources/python_layer
+        run(sys.executable, '-m', 'pip', 'install', '--no-deps', '--only-binary=:all:',
+            '--target', packages, 'opencv-python-headless>=4.10,<6')
+        for library in (packages/'cv2').rglob('*.dylib'):
+            run('/usr/bin/codesign', *sign_flags, library)
+        for extension in (packages/'cv2').rglob('*.so'):
+            run('/usr/bin/codesign', *sign_flags, extension)
+        run(sys.executable, resources/'omlx/custom_kernels/bitplane/install.py', '--site-packages', packages)
+        if not args.native_app:
+            for bundle in binpath.glob('*.bundle'):
+                shutil.copytree(bundle, resources/bundle.name, dirs_exist_ok=True)
         for name in ('omlx-cli', 'omlx-cluster-python'):
             wrapper = contents/'MacOS'/name
             if wrapper.exists():
@@ -113,7 +136,7 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
                 run('/usr/bin/codesign', *sign_flags, wrapper)
         metadata = {'source_commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
                     'source_dirty': bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True)),
-                    'native_shell': 'compiled from fork source with SwiftPM',
+                    'native_shell': 'Xcode' if args.native_app else 'SwiftPM',
                     'runtime_donor': donor.name, 'architecture': 'arm64',
                     'signature': ('local ad-hoc' if args.sign_identity == '-' else
                                   'local self-signed identity') + '; not notarized by Apple'}
@@ -125,6 +148,9 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
         if app.exists():
             shutil.rmtree(app)
         staged_app.rename(app)
+    if args.app_only:
+        print(json.dumps({'app': str(app)}, indent=2), flush=True)
+        return
     with tempfile.TemporaryDirectory(prefix='dmg-', dir=output) as folder:
         image_root = Path(folder)
         # The app is copied into the image; the Applications link enables drag-install.
