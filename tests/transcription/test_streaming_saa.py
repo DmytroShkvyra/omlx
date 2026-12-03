@@ -42,6 +42,15 @@ class RelabelTests(unittest.TestCase):
         text = '<spk:0> five six seven eight <spk:1> one two three four'
         self.assertEqual(relabel(text, probs), '<spk:5> five six seven eight <spk:3> one two three four')
 
+    def test_upload_keeps_the_continuing_speaker_at_a_window_boundary(self):
+        session = StreamingSpeakerSession()
+        session.last_probs = activity((20, 1))
+        self.assertEqual(session.relabel('<spk:1> Початок фрази.', upload=True), '<spk:1> Початок фрази.')
+        session.last_probs = activity((20, 1), (25, 0))
+        text = '<spk:0> Так. <spk:1> Продовжу цю фразу тут. <spk:0> Тепер інший голос.'
+        self.assertEqual(session.relabel(text, upload=True),
+                         '<spk:1> Так. <spk:1> Продовжу цю фразу тут. <spk:0> Тепер інший голос.')
+
     def test_silence_does_not_shift_words_onto_the_wrong_speaker(self):
         probs = activity((10, 2), (60, None), (10, 4))
         self.assertEqual(speaker_mapping('<spk:0> a b <spk:1> c d', probs), {0: 2, 1: 4})

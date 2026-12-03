@@ -73,11 +73,29 @@ def speaker_mapping(text, probs, threshold=ACTIVITY_THRESHOLD):
     return mapping
 
 
-def relabel(text, probs, threshold=ACTIVITY_THRESHOLD):
+def relabel(text, probs, threshold=ACTIVITY_THRESHOLD, *, previous_speaker=None):
     mapping = speaker_mapping(text, probs, threshold)
     if not mapping:
         return text
-    return SPEAKER.sub(lambda match: f'<spk:{mapping.get(int(match[1]), int(match[1]))}>', text)
+    text = SPEAKER.sub(lambda match: f'<spk:{mapping.get(int(match[1]), int(match[1]))}>', text)
+    if previous_speaker is None:
+        return text
+    tags = SPEAKER.finditer(text)
+    first, second = next(tags), next(tags, None)
+    if second is None or int(first[1]) == previous_speaker or int(second[1]) != previous_speaker:
+        return text
+    words = WORD.findall(strip_nonverbal(text[first.end():second.start()]))
+    if len(words) != 1:
+        return text
+    active = probs > threshold
+    voiced = np.flatnonzero(active.any(axis=1))
+    if not len(voiced):
+        return text
+    length = 2 * VOTE_RADIUS_FRAMES + 1
+    onset = active[voiced[0]:voiced[0] + length]
+    if len(onset) == length and onset[:, previous_speaker].all() and (onset.sum(axis=1) == 1).all():
+        return text[:first.start()] + f'<spk:{previous_speaker}>' + text[first.end():]
+    return text
 
 
 class StreamingSpeakerSession:
@@ -92,10 +110,16 @@ class StreamingSpeakerSession:
         self.tail = np.zeros(0, dtype=np.float32)
         self.model_id = None
         self.last_probs = None
+        self.last_upload_speaker = None
         self.chunks = 0
 
-    def relabel(self, text):
-        return relabel(text, self.last_probs)
+    def relabel(self, text, *, upload=False):
+        previous = self.last_upload_speaker if upload else None
+        text = relabel(text, self.last_probs, previous_speaker=previous)
+        if upload:
+            for match in SPEAKER.finditer(text):
+                self.last_upload_speaker = int(match[1])
+        return text
 
     def checkpoint(self):
         """Snapshot before a chunk that may be decoded again (unfinished sentence).

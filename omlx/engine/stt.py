@@ -353,7 +353,7 @@ def _decode_saa_upload_window(model, speakers, samples, options):
         text = text.strip()
         if tokens < options["max_tokens"] and not _trim_repetition_loop(text)[1]:
             if speakers is not None:
-                text = speakers.relabel(text)
+                text = speakers.relabel(text, upload=True)
             return text, None, tokens
     raise _IncompleteSAAWindow()
 

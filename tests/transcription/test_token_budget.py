@@ -97,7 +97,8 @@ class SegmentedBudgetTests(unittest.IsolatedAsyncioTestCase):
                     text = ' повтор' * 10
                 yield types.SimpleNamespace(text='<spk:0>' + text, generation_tokens=10)
 
-            def relabel(self, text):
+            def relabel(self, text, *, upload=False):
+                assert upload
                 return text.replace('<spk:0>', '<spk:2>')
 
         speakers = Speakers()
