@@ -78,7 +78,7 @@ async def join_recording_parts(paths, directory, video_size):
     manifest.write_text(''.join(entries), encoding='ascii')
     output = directory / ('joined.mp4' if canvas else 'joined.flac')
     options = (['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart']
-               if canvas else ['-c:a', 'copy'])
+               if canvas else ['-c:a', 'flac'])
     await command_bytes(ffmpeg, '-nostdin', '-v', 'error', '-y', '-f', 'concat',
                         '-safe', '1', '-i', str(manifest), *options, str(output), timeout=None)
     return output

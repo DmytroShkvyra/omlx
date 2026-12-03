@@ -218,6 +218,18 @@ class ExportTests(unittest.TestCase):
                            for start in (4000, 20000)]
             self.assertEqual(frequencies, [800, 400])
 
+    @unittest.skipUnless(recordings.tool('ffmpeg') and recordings.tool('ffprobe'), 'needs ffmpeg and ffprobe')
+    def test_joined_audio_metadata_describes_every_part(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder:
+            root = Path(folder)
+            paths = [root / 'first.wav', root / 'second.wav']
+            for path in paths:
+                sf.write(path, np.full(16000, 0.1, dtype=np.float32), 16000)
+
+            output = asyncio.run(join_recording_parts(paths, root, 0))
+            self.assertEqual(output.suffix, '.flac')
+            self.assertEqual(sf.info(output).duration, 2.0)
+
     @unittest.skipUnless(recordings.tool('ffmpeg'), 'needs ffmpeg')
     def test_video_is_kept_with_the_complete_dub_even_when_audio_runs_longer(self):
         ffmpeg = recordings.tool('ffmpeg')
