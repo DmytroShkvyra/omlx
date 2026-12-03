@@ -143,4 +143,8 @@ def dub_file(audio_id, kind):
     if kind == 'audio':
         found = _directory() / f'{audio_id}.dub.wav'
         return found if found.exists() else None
-    return next((p for p in sorted(_directory().glob(f'{audio_id}.dub.*')) if p.suffix != '.wav'), None)
+    synced = _directory() / f'{audio_id}.dub.sync.mp4'
+    if kind == 'synced':
+        return synced if synced.exists() else None
+    return next((p for p in sorted(_directory().glob(f'{audio_id}.dub.*'))
+                 if p.suffix != '.wav' and p != synced), None)

@@ -13,6 +13,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
+from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
 from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
@@ -445,6 +446,23 @@ def normalize_mimo_mxfp4_quant(cfg: dict) -> dict:
     return cfg
 
 
+def normalize_inkling2_modelopt_quant(cfg: dict) -> dict:
+    """Drop the ModelOpt quantization_config of Inkling 2 releases.
+
+    The releases declare their native NVFP4 and MXFP8 experts as ModelOpt NVFP4.
+    The Inkling 2 loader builds the expert carriers itself, and mlx-lm's ModelOpt
+    branch would otherwise infer a format for them and fail.
+    """
+    if cfg.get("model_type") not in INKLING2_MODEL_TYPES or isinstance(
+        cfg.get("quantization"), dict
+    ):
+        return cfg
+    qc = cfg.get("quantization_config")
+    if isinstance(qc, dict) and qc.get("quant_method") == "modelopt":
+        del cfg["quantization_config"]
+    return cfg
+
+
 def _patch_mlx_lm_load_config() -> None:
     """Wrap ``mlx_lm.utils.load_config`` to expand per-layer quant keys."""
     global _MLX_LM_LOAD_CONFIG_PATCHED
@@ -469,6 +487,7 @@ def _patch_mlx_lm_load_config() -> None:
         normalize_laguna_compressed_quant(cfg)
         normalize_bailing_hybrid_fp8_quant(cfg)
         normalize_mimo_mxfp4_quant(cfg)
+        normalize_inkling2_modelopt_quant(cfg)
         normalize_raon1_mini_model_file(cfg)
         return cfg
 
@@ -765,6 +784,14 @@ def maybe_apply_pre_load_patches(
         if apply_hy_v3_patch():
             logger.info("Hy3 pre-load patch applied for %s", model_name)
 
+    # Keep the types literal for cluster architecture discovery.
+    inkling2_types = {"inkling2", "inkling2_loop"}
+    if model_type in inkling2_types:
+        from ..patches.inkling2 import apply_inkling2_patch
+
+        if apply_inkling2_patch():
+            logger.info("Inkling 2 pre-load patch applied for %s", model_name)
+
     text_config = config.get("text_config")
     text_model_type = (
         text_config.get("model_type") if isinstance(text_config, dict) else None
@@ -945,6 +972,10 @@ def maybe_apply_pre_load_patches(
         from ..patches.minimax_m3_dspark import bundled_dspark_path
 
         minimax_dspark = bundled_dspark_path(model_name)
+    if model_type in inkling2_types:
+        from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
+
+        minimax_dspark = bundled_inkling2_dspark_path(model_name)
     if _is_mtp_compatible(config, model_type) or dflash_batched or minimax_dspark:
         mtp_enabled = bool(
             model_settings is not None and getattr(model_settings, "mtp_enabled", False)
@@ -1448,6 +1479,10 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
     if str(quantization.get("quant_method") or "").lower() == "paroquant":
         return False
     model_type = config.get("model_type")
+    if model_type in INKLING2_MODEL_TYPES:
+        from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
+
+        return bundled_inkling2_dspark_path(model_path) is not None
     if model_type == "qwen4_exp":
         if not _has_mtp_heads(config):
             return False

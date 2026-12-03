@@ -35,9 +35,10 @@ const flags=form=>['sounds','styles','raw_tags'].map(name=>form.get(name));
     let app=make();app.loadMarkPreferences();
     assert.deepEqual([app.soundsUpload,app.stylesUpload,app.rawTagsUpload],[true,true,false]);
     // Each option is remembered independently.
-    app.soundsUpload=false;app.stylesUpload=true;app.rawTagsUpload=true;app.saveMarkPreferences();
+    app.soundsUpload=false;app.stylesUpload=true;app.rawTagsUpload=true;app.verifySpeech=false;app.saveMarkPreferences();
     const restored=make();restored.loadMarkPreferences();
     assert.deepEqual([restored.soundsUpload,restored.stylesUpload,restored.rawTagsUpload],[false,true,true]);
+    assert.equal(restored.verifySpeech,false);
     // Nemotron uploads use the fork endpoint and carry the three flags.
     let request=await send(restored);
     assert.equal(request.url,'/v1/audio/transcriptions/diarize');

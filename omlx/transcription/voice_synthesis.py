@@ -217,10 +217,17 @@ class Voices:
     another language or read something else; each speaker's first good longer
     piece becomes a second, target-language reference (the anchor)."""
 
-    def __init__(self, stt_engine, tts_engine, folder, language=None, cache_dir=None):
+    def __init__(self, stt_engine, tts_engine, folder, language=None, cache_dir=None, target_language=None,
+                 verify_speech=True):
         from omlx.engine_core import get_mlx_executor
         self.stt_engine, self.tts_model = stt_engine, tts_engine._model
         self.folder, self.language = Path(folder), language
+        self.verify_speech = verify_speech
+        self.omnivoice = getattr(self.tts_model, 'model_type', None) == 'omnivoice'
+        self.speech_language = language or 'None'
+        if self.omnivoice and target_language:
+            from .translation import LANGUAGES
+            self.speech_language = LANGUAGES.get(target_language, target_language)
         self.cache_dir, self.cached, self.generated = (Path(cache_dir) if cache_dir else None), 0, 0
         self.loop, self.executor = asyncio.get_running_loop(), get_mlx_executor()
         self.sample_rate = self.tts_model.sample_rate
@@ -252,15 +259,28 @@ class Voices:
             sf.write(str(clip), samples[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)], SAMPLE_RATE)
             heard = await self.stt_engine.transcribe(str(clip), language=self.language, task='asr',
                                                      prompt=ORIGINAL_LANGUAGE_PROMPT)
-            codes = await self.loop.run_in_executor(self.executor, self.tts_model.encode_reference_audio, str(clip))
-            self.references[slot] = (codes, strip_marks(heard.get('text') or '').strip() or None)
+            ref_text = strip_marks(heard.get('text') or '').strip() or None
+            codes = await self.loop.run_in_executor(self.executor, self._encode_reference, str(clip), ref_text)
+            self.references[slot] = (codes, ref_text)
+
+    def _encode_reference(self, path, text):
+        if self.omnivoice:
+            from mlx_audio.tts.models.omnivoice.utils import create_voice_clone_prompt
+            return create_voice_clone_prompt(path, tokenizer=self.tts_model.audio_tokenizer, ref_text=text)
+        return self.tts_model.encode_reference_audio(path)
 
     def slot(self, speaker):
         slot = self.mapping.get(speaker, self.fallback)
         return slot if slot in self.spans else self.fallback
 
     def _render(self, text, refs, seed):
-        if len(refs) == 1:
+        if self.omnivoice:
+            import mlx.core as mx
+            mx.random.seed(seed)
+            stream = self.tts_model.generate(text=' '.join(_TAG.sub(' ', text).split()),
+                                             language=self.speech_language,
+                                             ref_tokens=refs[0][0], ref_text=refs[0][1])
+        elif len(refs) == 1:
             stream = self.tts_model.generate(text=text, ref_audio_codes=refs[0][0], ref_text=refs[0][1],
                                              temperature=0.8, max_new_tokens=frame_budget(text), seed=seed)
         else:
@@ -293,6 +313,8 @@ class Voices:
         for attempt, refs in enumerate(plans):
             audio = tidy(await self.loop.run_in_executor(self.executor, self._render, piece, refs,
                                                          7 + 101 * attempt), self.sample_rate)
+            if not self.verify_speech:
+                return audio, None
             if not spoken_words(piece):
                 return audio, 1.0
             sf.write(str(self.check), audio, self.sample_rate)
@@ -315,6 +337,8 @@ class Voices:
         if self.cache_dir is None:
             return None
         model = getattr(self.tts_model, 'name', None) or type(self.tts_model).__name__
+        if self.omnivoice:
+            model = f'omnivoice|{model}|{self.speech_language}'
         key = f'{model}|{slot}|{self.spans.get(slot)}|{piece}'
         return self.cache_dir / (hashlib.sha1(key.encode()).hexdigest() + '.npz')
 
@@ -331,7 +355,7 @@ class Voices:
                 pass  # a damaged entry is generated again
         audio, score = await self.speak(piece, slot)
         self.generated += 1
-        if cached is not None and score >= GOOD_MATCH:
+        if self.verify_speech and cached is not None and score >= GOOD_MATCH:
             try:
                 cached.parent.mkdir(parents=True, exist_ok=True)
                 partial = cached.with_name(cached.stem + '.part.npz')
@@ -344,7 +368,7 @@ class Voices:
 
     async def remember(self, slot, piece, audio, score):
         import soundfile as sf
-        if slot not in self.anchors and score >= GOOD_MATCH and len(audio) >= ANCHOR_MIN_SECONDS * self.sample_rate:
+        if not self.omnivoice and slot not in self.anchors and score >= GOOD_MATCH and len(audio) >= ANCHOR_MIN_SECONDS * self.sample_rate:
             sf.write(str(self.check), audio, self.sample_rate)
             codes = await self.loop.run_in_executor(self.executor, self.tts_model.encode_reference_audio,
                                                     str(self.check))
@@ -354,6 +378,9 @@ class Voices:
         """Audio of one piece. later: the following (key, piece, slot) items; a speaker
         who opens with a short reply gets their first longer piece synthesised ahead,
         so the reply already has a target-language anchor to follow."""
+        if self.omnivoice or not self.verify_speech:
+            audio, _ = await self.speak_cached(piece, slot)
+            return audio
         if slot not in self.anchors and slot not in self.tried_anchor and not self.anchor_worthy(piece):
             self.tried_anchor.add(slot)
             ahead = next(((k, p) for k, p, s in later if s == slot and self.anchor_worthy(p)), None)
@@ -393,7 +420,7 @@ def speech_cache(recording):
 
 
 async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
-                           fillers='pause', timing_engine=None):
+                           fillers='pause', timing_engine=None, verify_speech=True):
     """Yield ('progress', message) and ('audio', float32 array, sample_rate) events.
 
     There is no length limit: the script is synthesised piece by piece and
@@ -409,7 +436,9 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
     samples = load_recording(recording)
     yield ('progress', 'Визначаю мовців і шукаю зразки їхніх голосів…')
     with tempfile.TemporaryDirectory() as folder:
-        voices = Voices(stt_engine, tts_engine, folder, language, cache_dir=speech_cache(recording))
+        voices = Voices(stt_engine, tts_engine, folder, language, cache_dir=speech_cache(recording),
+                        target_language=meta.get('target_language') if use_translation else None,
+                        verify_speech=verify_speech)
         await voices.prepare(samples, meta, speakers)
         yield ('progress', 'Ділю текст на фрази за оригіналом…')
         phrases, _ = await plan(voices, recording, samples, meta, use_translation, fillers, timing_engine)
@@ -439,11 +468,11 @@ async def synthesize_parts(stt_engine, tts_engine, recording, meta, use_translat
 
 
 async def synthesize(stt_engine, tts_engine, recording, meta, use_translation=False, language=None,
-                     fillers='pause', timing_engine=None):
+                     fillers='pause', timing_engine=None, verify_speech=True):
     """WAV bytes of the whole transcription (non-streaming callers)."""
     audio, sample_rate, turns = [], 24000, 0
     async for event in synthesize_parts(stt_engine, tts_engine, recording, meta, use_translation, language,
-                                        fillers, timing_engine):
+                                        fillers, timing_engine, verify_speech=verify_speech):
         if event[0] == 'audio':
             audio.append(event[1])
             sample_rate = event[2]

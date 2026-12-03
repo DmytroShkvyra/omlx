@@ -75,6 +75,8 @@ VLM_MODEL_TYPES = {
     "phi4mm",
     "youtu_vl",
     "inkling",
+    "inkling2",
+    "inkling2_loop",
     "inkling_mm_model",  # config model_type of Inkling Small checkpoints
     "muse_glimmer",
     "muse_spark",

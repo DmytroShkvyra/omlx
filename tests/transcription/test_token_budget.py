@@ -75,6 +75,59 @@ class SegmentedBudgetTests(unittest.IsolatedAsyncioTestCase):
         for seconds, budget in seen:
             self.assertEqual(budget, token_budget(seconds))
 
+    async def test_diarized_upload_recovers_a_loop_and_decodes_later_audio(self):
+        from omlx.transcription.diarization import transcription_events
+
+        segments = [np.full(16000, value, dtype=np.float32) for value in (1, 2, 3)]
+        calls = []
+
+        class Speakers:
+            def checkpoint(self):
+                return len(calls)
+
+            def restore(self, checkpoint):
+                self.restored = checkpoint
+
+            def generate(self, model, samples, **options):
+                number = int(samples[0])
+                penalty = options.get('repetition_penalty')
+                calls.append((number, penalty, options.get('language')))
+                text = {1: 'Початок.', 2: 'Середина.', 3: 'Остання репліка.'}[number]
+                if number == 2 and penalty is None:
+                    text = ' повтор' * 10
+                yield types.SimpleNamespace(text='<spk:0>' + text, generation_tokens=10)
+
+            def relabel(self, text):
+                return text.replace('<spk:0>', '<spk:2>')
+
+        speakers = Speakers()
+        engine = STTEngine.__new__(STTEngine)
+        engine._model = types.SimpleNamespace()
+        engine._model_name = 'nemotron'
+        engine._begin_activity = lambda *args, **kwargs: 'activity'
+        engine.begin_diarize_session = lambda: None
+        engine.end_diarize_session = lambda: None
+
+        async def finish(_):
+            return None
+
+        engine._finish_activity = finish
+        with patch('omlx.transcription.runtime.is_nemotron_model', return_value=True), \
+                patch('omlx.engine.stt._load_audio_samples'), \
+                patch('omlx.engine.stt._split_audio_segments', return_value=segments), \
+                patch('omlx.transcription.streaming_saa.StreamingSpeakerSession', return_value=speakers), \
+                patch('omlx.api.audio_routes._record_audio_request'):
+            events = [json.loads(event[6:]) async for event in transcription_events(
+                engine, 'upload.wav', 'nemotron', DEFAULT_MAX_TOKENS, windowed_saa=True)]
+
+        self.assertEqual(calls, [(1, None, None), (2, None, None), (2, 1.1, None), (3, None, None)])
+        self.assertEqual(speakers.restored, 1)
+        self.assertEqual(events[-1]['type'], 'transcript.text.done')
+        self.assertEqual(events[-1]['source_segments'], [
+            {'speaker': 2, 'text': text} for text in ('Початок.', 'Середина.', 'Остання репліка.')
+        ])
+        self.assertEqual(events[-1]['usage']['output_tokens'], 30)
+
 
 if __name__ == '__main__':
     unittest.main()

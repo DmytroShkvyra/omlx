@@ -112,6 +112,55 @@ class FakeSTT:
 
 
 class SynthesisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_optional_verification_skips_asr_and_does_not_cache_unchecked_audio(self):
+        text = 'Перевіримо повний текст українською.'
+        meta = {'annotations': [{'text': text}]}
+        tts = FakeTTS(seconds=2, says=lambda text, seed: 'Wrong language entirely' if seed == 7 else text)
+        stt = FakeSTT(tts)
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, patch(
+                'omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))):
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * 6, dtype=np.float32), 16000)
+            await synthesize(stt, types.SimpleNamespace(_model=tts), recording, meta, verify_speech=False)
+            self.assertEqual(len(tts.calls), 1)
+            self.assertEqual(stt.checks, [])
+            self.assertFalse(Path(folder, 'r.speech').exists())
+
+            await synthesize(stt, types.SimpleNamespace(_model=tts), recording, meta)
+            self.assertEqual(len(tts.calls), 3)
+            self.assertEqual(stt.checks, [None, None])
+            self.assertEqual(len(list(Path(folder, 'r.speech').glob('*.npz'))), 1)
+
+    async def test_omnivoice_reuses_reference_and_gets_the_translation_language(self):
+        class OmniVoice(FakeTTS):
+            model_type = 'omnivoice'
+            audio_tokenizer = object()
+
+            def generate(self, text, *, language, ref_tokens, ref_text):
+                self.calls.append((text, language, ref_tokens, ref_text))
+                self.spoken = text
+                yield types.SimpleNamespace(audio=np.full(4800, 0.1, dtype=np.float32))
+
+        source = 'First. Then we go.'
+        translation = 'Так. Потім ідемо.'
+        meta = {'diarize': False, 'model_text': source, 'annotations': [{'text': source}],
+                'target_language': 'Ukrainian', 'translation_annotations': [{'text': translation}]}
+        tts = OmniVoice()
+        stt = FakeSTT(tts)
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, patch(
+                'omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))), patch(
+                'mlx_audio.tts.models.omnivoice.utils.create_voice_clone_prompt', return_value='tokens') as encode:
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.zeros(16000 * 6, dtype=np.float32), 16000)
+            wav, _ = await synthesize(stt, types.SimpleNamespace(_model=tts), recording, meta,
+                                      use_translation=True, language='en')
+        self.assertEqual(wav[:4], b'RIFF')
+        encode.assert_called_once()
+        self.assertIs(encode.call_args.kwargs['tokenizer'], tts.audio_tokenizer)
+        self.assertEqual(' '.join(call[0] for call in tts.calls), translation)
+        self.assertTrue(all(call[1:] == ('uk', 'tokens', 'зразок 1') for call in tts.calls))
+        self.assertEqual(stt.heard, [('asr', 'en')])
+
     async def test_each_speaker_gets_its_own_reference_and_tags_reach_higgs(self):
         probs = runs((60, [0]), (60, [1]))
         meta = {'diarize': True, 'model_text': '<spk:0> Перший мовець. <spk:1> Другий <ev:laughter> мовець.',

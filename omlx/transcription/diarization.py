@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Fork modification: migrated meeting transcription features from the local prototype.
-"""Native whole-recording Nemotron speaker attribution and translation in the isolated server.
+"""Nemotron speaker attribution and translation in the isolated server.
 
 The perception encoder keeps its own Sortformer state across internal windows.
-Do not run SAA through the independent 30-second ASR calls in upload_compat.
+Long uploads keep one speaker state across bounded SAA decodes.
 Speaker IDs are local to one file. This MLX conversion lacks the native CTC
 timestamp head; optional visual processing estimates intervals with ASR windows.
 """
@@ -125,7 +125,8 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
                                diarize=True, translate=False, target_language='Ukrainian',
                                translation_model=None, translation_context='', visual=None, video_path=None,
                                speaker_session=None, sounds=False, styles=False, raw_tags=False,
-                               nonverbal=False, mark_donor=None, store_audio=False):
+                               nonverbal=False, mark_donor=None, store_audio=False,
+                               windowed_saa=False):
     from omlx.api import audio_routes as audio
     raw = []
     # sounds/styles ask the model for event/style tokens (styles are also
@@ -156,6 +157,8 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
         speaker_session = None
     if speaker_session is not None:
         kw['speaker_session'] = speaker_session
+    if windowed_saa and diarize:
+        kw['windowed_saa'] = True
     iterator = None
     native_scope = nullcontext()
     native_capture = None
@@ -207,7 +210,7 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             delta = formatter.feed(raw[-1])
             if delta and not translate and speaker_session is None:
                 yield audio._sse_event({'type': 'transcript.text.delta', 'delta': delta})
-            if _trim_repetition_loop(''.join(raw))[1]:
+            if not chunk.get('windowed_saa') and _trim_repetition_loop(''.join(raw))[1]:
                 hallucination_truncated = True
                 yield audio._sse_event({'type': 'transcript.status',
                     'message': 'Виявлено зациклений фрагмент (ймовірно, тиша чи шум); зупиняю цю розшифровку раніше.'})
@@ -314,18 +317,20 @@ async def transcription_events(engine, path, model, max_tokens, language=None, p
             final_text = interval_text(segments, visual.labels)
             segments = [{**s, 'speaker_label': visual.labels.get(s.get('speaker'))} for s in segments]
         audio_id = None
+        kept_video = False
         if store_audio:
             # Kept for later voice synthesis (cloned voices are cut from it).
             try:
-                from .recordings import store
+                from .recordings import store, video
                 import asyncio as _asyncio
                 audio_id = await _asyncio.to_thread(store, path)
+                kept_video = video(audio_id) is not None
             except Exception as exc:
                 yield audio._sse_event({'type': 'transcript.status',
                                         'message': 'Запис не збережено для озвучення: ' + str(exc)[:160]})
         yield audio._sse_event({
             'type': 'transcript.text.done',
-            **({'audio_id': audio_id} if audio_id else {}),
+            **({'audio_id': audio_id, 'has_video': kept_video} if audio_id else {}),
             'text': final_text,
             'raw_text': text,
             # TTS metadata: original-language model output with every speaker and

@@ -63,6 +63,24 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([(p['start'], p['end'], p['text']) for p in phrases],
                          [(1.0, 2.2, 'Привіт. Друзі мої.')])
 
+    def test_merged_translation_starts_at_the_first_source_sentence(self):
+        source = annotate('Yes. I will review the new documentation with the whole team.', False)
+        target = [{'text': 'Так, я перегляну нову документацію з усією командою.'}]
+        times = [(1.0, 1.3)] + [(10.0 + k * .2, 10.0 + (k + 1) * .2) for k in range(10)]
+        phrases = plan_phrases(source, target, times)
+        self.assertEqual(len(phrases), 1)
+        self.assertEqual(phrases[0]['start'], 1.0)
+
+    def test_equal_sentence_counts_keep_alignment_despite_translation_lengths(self):
+        source = annotate('Yes. Then go.', False)
+        translation = 'Так, звісно, я цілком із цим погоджуюся. Іди.'
+        times = [(1.0, 1.4), (8.0, 8.3), (8.4, 8.6)]
+        phrases = plan_phrases(source, [{'text': translation}], times)
+        self.assertEqual([(p['start'], p['end'], p['text']) for p in phrases], [
+            (1.0, 1.4, 'Так, звісно, я цілком із цим погоджуюся.'),
+            (8.0, 8.6, 'Іди.'),
+        ])
+
 
 class StretchTests(unittest.TestCase):
     def test_wsola_changes_length_but_not_pitch(self):
@@ -140,71 +158,39 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
                          [('А. Б.', 0, 2), ('В.', 2.1, 3), ('Г.', 5, 6)])
 
 
-class FakeLLM:
-    """httpx.AsyncClient stand-in for the translation model: answers with a fixed short text."""
-    requests = []
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def aclose(self):
-        pass
-
-    async def post(self, url, json):
-        FakeLLM.requests.append(json)
-        body = __import__('json').loads(json['messages'][1]['content'])
-        answer = 'Коротко.' if body['max_characters'] < 30 else 'Трохи коротший переклад тут.'
-        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
-            'choices': [{'finish_reason': 'stop', 'message': {'content': answer}}]})
-
-
 class FitTests(unittest.IsolatedAsyncioTestCase):
-    async def test_a_translation_too_long_for_its_slot_is_shortened_before_synthesis(self):
+    async def test_long_translations_are_spoken_in_full_and_sped_up(self):
         source = 'So we test. Then we stop.'
         long = 'Отже, ми дуже ретельно все перевіряємо разом з усією командою, як і домовлялися.'
+        end = 'Потім зупиняємось.'
         meta = {'diarize': False, 'model_text': source, 'annotations': annotate(source, False),
-                'translation_annotations': [{'text': long + ' Потім зупиняємось.', 'marks': [], 'spans': []}],
+                'translation_annotations': [{'text': f'{long} {end}', 'marks': [], 'spans': []}],
                 'target_language': 'Ukrainian'}
         timing = types.SimpleNamespace(_model=types.SimpleNamespace(generate=lambda path, **kw: tokens(
             (' so', 1.0, 1.2), (' we', 1.2, 1.4), (' test.', 1.4, 1.9), (' then', 3.0, 3.2), (' we', 3.2, 3.4),
             (' stop.', 3.4, 3.9))))
-        tts = FakeTTS(seconds=lambda t: len(t) / 13)
-        FakeLLM.requests = []
+        tts = FakeTTS(seconds=lambda text: len(text) / 12)
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \
-                patch('httpx.AsyncClient', FakeLLM), \
-                patch('omlx.transcription.translation.translation_connection', return_value=('http://x/v1', {})):
+                patch('httpx.AsyncClient', side_effect=AssertionError('dubbing called the translator')), \
+                patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((50, [0]))):
             recording = Path(folder) / 'r.wav'
-            sf.write(recording, np.zeros(16000 * 6, dtype=np.float32), 16000)
-            with patch('omlx.transcription.voice_synthesis.speaker_activity', return_value=runs((60, [0]))):
-                *_, (_, track, rate, stats) = [e async for e in dub_parts(
-                    FakeSTT(tts), types.SimpleNamespace(_model=tts), recording, meta, use_translation=True,
-                    timing_engine=timing, translation_model='m')]
-                spoken = [call[0] for call in tts.calls]
-                self.assertNotIn(long, ' '.join(spoken), 'the long translation is never synthesised')
-                self.assertEqual(stats['shortened'], 1)
-                request = FakeLLM.requests[0]
-                self.assertEqual(request['model'], 'm')
-                self.assertIn('So we test.', request['messages'][1]['content'], 'the original goes along')
-                # A second run takes the shortened text from the cache: no new model request.
-                FakeLLM.requests = []
-                [e async for e in dub_parts(FakeSTT(tts), types.SimpleNamespace(_model=tts), recording, meta,
-                                            use_translation=True, timing_engine=timing, translation_model='m')]
-                self.assertEqual(FakeLLM.requests, [])
+            sf.write(recording, np.zeros(16000 * 4, dtype=np.float32), 16000)
+            *_, (_, track, rate, stats) = [e async for e in dub_parts(
+                FakeSTT(tts), types.SimpleNamespace(_model=tts), recording, meta, use_translation=True,
+                timing_engine=timing)]
 
-    async def test_without_translation_nothing_is_rewritten(self):
-        _, track, rate, stats = await DubTests.dub(self, 0.3)
-        self.assertEqual(stats['shortened'], 0)
+        self.assertEqual([call[0] for call in tts.calls], [long, end])
+        self.assertEqual(stats['stretched'], 2)
+        first, last = stats['speech_spans']
+        self.assertLess(first[1] - first[0], len(long) / 12)
+        self.assertLess(first[1], last[0])
+        self.assertGreater(last[1], 4)
+        self.assertAlmostEqual(len(track) / rate, last[1], places=4)
 
 
 class ExportTests(unittest.TestCase):
     @unittest.skipUnless(recordings.tool('ffmpeg'), 'needs ffmpeg')
-    def test_video_is_kept_and_gets_the_new_track_only(self):
+    def test_video_is_kept_with_the_complete_dub_even_when_audio_runs_longer(self):
         ffmpeg = recordings.tool('ffmpeg')
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \
                 patch.object(recordings, '_directory', return_value=Path(folder)):
@@ -214,11 +200,15 @@ class ExportTests(unittest.TestCase):
                            check=True)
             audio_id = recordings.store(source)
             self.assertEqual(recordings.video(audio_id).suffix, '.mp4')
-            files = export(np.zeros(48000, dtype=np.float32), 24000, audio_id)
+            files = export(np.zeros(72000, dtype=np.float32), 24000, audio_id)
             self.assertEqual(recordings.dub_file(audio_id, 'video'), files['video'])
             probe = subprocess.run([recordings.tool('ffprobe'), '-v', 'error', '-show_entries', 'stream=codec_type',
                                     '-of', 'csv=p=0', str(files['video'])], capture_output=True, text=True).stdout
             self.assertEqual(sorted(probe.split()), ['audio', 'video'])
+            probe = subprocess.run([recordings.tool('ffprobe'), '-v', 'error', '-select_streams', 'a:0',
+                                    '-show_entries', 'stream=duration', '-of', 'csv=p=0', str(files['video'])],
+                                   check=True, capture_output=True, text=True)
+            self.assertAlmostEqual(float(probe.stdout), 3.0, places=2)
 
     def test_audio_upload_keeps_no_video_and_prune_removes_dub_files(self):
         with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, \

@@ -116,9 +116,14 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                                           diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                           translation_model=translation_model, translation_context=translation_context,
                                           visual=visual, video_path=path if visual is not None and is_video else None,
-                                          **marks, store_audio=True)
+                                          **marks, store_audio=True, windowed_saa=True)
             first = await events.__anext__()
-            response = StreamingResponse(audio._stream_with_prefetched_chunk(first, events),
+            # ASR, visual analysis and translation can be silent for minutes.
+            # Keep the HTTPS proxy/client connection alive during those awaits.
+            # Starlette handles disconnect cancellation; the wrapper drains it
+            # before closing the iterator that owns the uploaded file.
+            from omlx.server import _with_sse_keepalive
+            response = StreamingResponse(_with_sse_keepalive(events, first_chunk=first),
                 media_type='text/event-stream',
                 headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-cache'})
             path = None  # The generator owns and cleans up the uploaded file.
@@ -130,7 +135,7 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
                                                diarize=is_diarize, translate=is_translate, target_language=target_lang,
                                                translation_model=translation_model, translation_context=translation_context,
                                                visual=visual, video_path=path if visual is not None and is_video else None,
-                                               **marks, store_audio=True):
+                                               **marks, store_audio=True, windowed_saa=True):
             payload = json.loads(event.removeprefix('data: '))
             if payload['type'] == 'error':
                 raise HTTPException(500, detail=payload['error']['message'])
@@ -154,34 +159,68 @@ async def diarize(file: UploadFile = File(...), model: str = Form(...),
 @audio.router.get('/v1/audio/speech/transcription/dub/{audio_id}/{kind}')
 async def dubbed_file(audio_id: str, kind: str):
     """Fork modification: the dubbing result of a transcription ('audio' WAV or 'video')."""
-    from fastapi.responses import FileResponse
+    from .media import file_response
+    return file_response(audio_id, kind)
+
+
+@audio.router.post('/v1/audio/speech/transcription/dub/{audio_id}/{kind}/access')
+async def dubbed_file_access(audio_id: str, kind: str, payload: dict = Body(...)):
+    """Issue a file-scoped URL using the existing inference authentication."""
+    from .media import issue_access
+    return issue_access(audio_id, kind, payload.get('download', False))
+
+
+@audio.router.post('/v1/audio/speech/transcription/lipsync')
+async def lipsync_dub(request: Request, payload: dict = Body(...)):
+    """Retry only lip-sync on a kept dub, without loading STT, translation or TTS."""
+    import asyncio
+    import soundfile as sf
     from . import recordings
-    if kind not in ('audio', 'video'):
-        raise HTTPException(404, detail='Невідомий тип файлу.')
+    from .lipsync import postprocess, runtime, speech_spans
+    audio_id = payload.get('audio_id')
     try:
-        found = recordings.dub_file(audio_id, kind)
+        original = recordings.dub_file(audio_id, 'video')
+        wav = recordings.dub_file(audio_id, 'audio')
+        if original is None or wav is None or recordings.video(audio_id) is None:
+            raise ValueError('Спочатку створіть дубляж збереженого відео.')
+        spans = speech_spans(payload.get('spans'))
+        runtime()
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(410, detail=str(exc)) from exc
-    if found is None:
-        raise HTTPException(404, detail='Озвучки під відео для цього запису ще немає.')
-    types = {'.wav': 'audio/wav', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
-             '.mkv': 'video/x-matroska'}
-    return FileResponse(found, media_type=types.get(found.suffix.lower(), 'application/octet-stream'),
-                        filename=f'dub-{audio_id[:8]}{found.suffix.lower()}')
+    seconds = (await asyncio.to_thread(sf.info, str(wav))).duration
+    base = f'/v1/audio/speech/transcription/dub/{audio_id}'
+
+    async def lines():
+        try:
+            async for event in postprocess(audio_id, spans, request):
+                if event['type'] == 'lipsync':
+                    event = {'type': 'dub', 'seconds': round(seconds, 1),
+                             'stats': {'speech_spans': spans, 'lipsync': event['stats']},
+                             'audio_url': base + '/audio', 'video_url': event['video_url'],
+                             'video_name': event['video_name'], 'original_video_url': base + '/video',
+                             'original_video_name': original.name}
+                yield json.dumps(event, ensure_ascii=False) + '\n'
+            yield json.dumps({'type': 'done'}) + '\n'
+        except Exception as exc:
+            yield json.dumps({'type': 'error', 'detail': str(exc)[:500]}, ensure_ascii=False) + '\n'
+
+    return StreamingResponse(lines(), media_type='application/x-ndjson',
+                             headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-cache'})
 
 
 @audio.router.post('/v1/audio/speech/transcription')
 async def speak_transcription(request: Request, payload: dict = Body(...)):
-    """Fork modification: speak a transcription with Higgs Audio v3, cloning each speaker.
+    """Speak a transcription using a model that can clone each speaker's voice.
 
     Body: {"model": STT model id, "audio_id": kept recording, "meta": {model_text,
     annotations, translation_annotations, diarize}, "use_translation": bool,
     "language": recognition language, "tts_model": optional TTS model id,
     "fillers": "pause" (default) | "drop" | "keep" for hesitation sounds like "е-е",
-    "mode": "speak" (default) | "dub" — dub places every phrase at its original time in
-    a track as long as the recording and, for a kept video, replaces its sound}."""
+    "verify_speech": bool (default true),
+    "mode": "speak" (default) | "dub" — dub fits each synthesized phrase to the
+    timeline and replaces the sound of a kept video}."""
     from fastapi.responses import Response
     from omlx.engine.tts import TTSEngine
     from . import recordings
@@ -189,12 +228,26 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
     meta = payload.get('meta')
     if not isinstance(meta, dict) or not isinstance(meta.get('annotations'), list):
         raise HTTPException(400, detail='Немає розмітки транскрипції для озвучення.')
+    verify_speech = payload.get('verify_speech', True)
+    if type(verify_speech) is not bool:
+        raise HTTPException(400, detail='verify_speech має бути true або false.')
     try:
         recording = recordings.path(payload.get('audio_id'))
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(410, detail=str(exc)) from exc
+    lipsync = payload.get('lipsync', False)
+    if type(lipsync) is not bool:
+        raise HTTPException(400, detail='lipsync має бути true або false.')
+    if lipsync:
+        from .lipsync import runtime as lipsync_runtime
+        if payload.get('mode') != 'dub' or recordings.video(payload.get('audio_id')) is None:
+            raise HTTPException(400, detail='Синхронізація губ доступна для дубляжу збереженого відео.')
+        try:
+            lipsync_runtime()
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     pool = audio._get_engine_pool()
     tts_id = payload.get('tts_model')
     if not tts_id:
@@ -209,18 +262,20 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
         raise HTTPException(404, detail=str(exc)) from exc
     if not isinstance(stt_engine, STTEngine) or not is_nemotron_model(stt_engine._model):
         raise HTTPException(400, detail='Для зразків голосу потрібна модель Nemotron Transcribe.')
-    if not isinstance(tts_engine, TTSEngine) or not hasattr(tts_engine._model, 'encode_reference_audio'):
-        raise HTTPException(400, detail='Обрана модель не підтримує клонування голосу Higgs Audio v3.')
+    if not isinstance(tts_engine, TTSEngine) or not (
+            getattr(tts_engine._model, 'model_type', None) == 'omnivoice'
+            or hasattr(tts_engine._model, 'encode_reference_audio')):
+        raise HTTPException(400, detail='Для дубляжу виберіть OmniVoice або Higgs Audio v3.')
     # Pin both engines: the pool must not evict either between the steps.
     import logging
     import time as _time
     log = logging.getLogger('omlx.transcription.speech')
     started = _time.monotonic()
     fillers = payload.get('fillers') if payload.get('fillers') in ('pause', 'drop', 'keep') else 'pause'
-    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s, fillers=%s, mode=%s',
+    log.info('Speak transcription: audio_id=%s, tts=%s, turns=%d, translation=%s, stream=%s, fillers=%s, mode=%s, verify_speech=%s',
              payload.get('audio_id'), tts_id, len(meta.get('annotations') or []),
              bool(payload.get('use_translation')), bool(payload.get('stream')), fillers,
-             payload.get('mode') or 'speak')
+             payload.get('mode') or 'speak', verify_speech)
 
     dubbing = payload.get('mode') == 'dub'
     timing_engine = None
@@ -253,16 +308,14 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
                 await engine._finish_activity(activity)
 
     options = dict(use_translation=bool(payload.get('use_translation')), language=payload.get('language') or None,
-                   fillers=fillers, timing_engine=timing_engine)
+                   fillers=fillers, timing_engine=timing_engine, verify_speech=verify_speech)
     if dubbing:
         from .dubbing import dub_parts, export
         audio_id = payload.get('audio_id')
 
         async def dub_lines():
             try:
-                model_for_fit = str(meta.get('translation_model') or payload.get('translation_model') or '')[:512]
-                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta,
-                                                    translation_model=model_for_fit or None, **options)):
+                async for event in pinned(dub_parts(stt_engine, tts_engine, recording, meta, **options)):
                     if await request.is_disconnected():
                         return
                     if event[0] == 'progress':
@@ -279,6 +332,23 @@ async def speak_transcription(request: Request, payload: dict = Body(...)):
                                       'video_url': base + '/video' if files['video'] else None,
                                       'video_name': files['video'].name if files['video'] else None},
                                      ensure_ascii=False) + '\n'
+                if lipsync:
+                    from .lipsync import postprocess
+                    try:
+                        async for event in postprocess(audio_id, stats.get('speech_spans'), request):
+                            if event['type'] == 'lipsync':
+                                event = {'type': 'dub', 'seconds': round(len(track) / rate, 1),
+                                         'stats': {**stats, 'lipsync': event['stats']},
+                                         'audio_url': base + '/audio',
+                                         'original_video_url': base + '/video',
+                                         'original_video_name': files['video'].name,
+                                         'video_url': event['video_url'], 'video_name': event['video_name']}
+                            yield json.dumps(event, ensure_ascii=False) + '\n'
+                    except Exception as exc:
+                        # The regular dub was already published above and remains usable.
+                        log.warning('LatentSync post-processing failed: %s', exc)
+                        yield json.dumps({'type': 'warning', 'message': 'Дубляж готовий, але синхронізація '
+                                          'губ не завершилася: ' + str(exc)[:400]}, ensure_ascii=False) + '\n'
                 yield json.dumps({'type': 'done'}) + '\n'
             except Exception as exc:
                 yield json.dumps({'type': 'error', 'detail': str(exc)[:500]}, ensure_ascii=False) + '\n'

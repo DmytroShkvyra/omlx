@@ -838,6 +838,10 @@ try:
     from .transcription import microphone_routes as _meeting_microphone  # noqa: F401
 
     app.include_router(audio_router, dependencies=[Depends(verify_inference_api_key)])
+    # Media elements/downloads cannot send Bearer headers. Each media URL is
+    # instead authorized by an expiring capability issued via the audio router.
+    from .transcription.media import router as meeting_media_router
+    app.include_router(meeting_media_router)
     # The realtime WebSocket router authenticates in-band (first message):
     # HTTP auth dependencies cannot resolve WebSocket scopes, and browsers cannot set an
     # Authorization header on WebSocket connections.
@@ -3079,6 +3083,7 @@ async def _with_sse_keepalive(
     interval: float = 10.0,
     disconnect_poll: float = 2.0,
     keepalive_chunk: str | Callable[[], str | None] | None = _KEEPALIVE_COMMENT,
+    first_chunk: str | None = None,
 ) -> AsyncIterator[str]:
     """Wrap an SSE generator to send periodic keepalive frames.
 
@@ -3089,6 +3094,9 @@ async def _with_sse_keepalive(
     keepalive_chunk: a legacy SSE comment, a protocol-aware no-op event,
     or None to disable emission entirely. A callable can build a fresh event
     with per-stream state, returning None when no keepalive should be emitted.
+
+    first_chunk can carry an already-prefetched event. Its iterator is already
+    running, so close it even if the response is cancelled after that event.
 
     When http_request is provided, also polls for client disconnect
     between prefill steps. This detects cancellation during long prefills
@@ -3114,14 +3122,15 @@ async def _with_sse_keepalive(
             )
         return disconnected
 
-    # Send initial keepalive immediately so clients with short read
-    # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
-    if keepalive_chunk is not None:
-        chunk = keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
-        if chunk is not None:
-            yield chunk
-
     try:
+        # Start promptly and keep ownership of a prefetched iterator throughout
+        # the response, including cancellation at the initial yield.
+        if first_chunk is not None:
+            yield first_chunk
+        elif keepalive_chunk is not None:
+            chunk = keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
+            if chunk is not None:
+                yield chunk
         while True:
             # A continuously-ready token stream never enters the timeout branch
             # below. Probe on elapsed wall time as well so aborting a fast client

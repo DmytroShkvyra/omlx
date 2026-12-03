@@ -107,6 +107,66 @@ Requires macOS 15.0+ (Sequoia), Python 3.11–3.13, and Apple Silicon (M1/M2/M3/
 
 ## Quickstart
 
+### Meeting fork: optional LatentSync 1.6 lip-sync
+
+The meeting UI has **«Синхронізувати губи після дубляжу»**, off by default.
+It runs after the dubbed audio is assembled, using the actual fitted speech
+intervals. The regular dubbed video remains available; a separate MP4 contains
+the regenerated mouth movements and the same dubbed audio. A failed lip-sync
+step reports a warning and keeps the regular dubbing result.
+
+Prepare this runtime on the physical Apple Silicon Mac, separately from oMLX:
+
+```bash
+zsh apps/omlx-mac/Scripts/setup_latentsync.sh '/Volumes/T7 Shield/latentsync'
+zsh apps/omlx-mac/Scripts/setup_latentsync_mlx.sh '/Volumes/T7 Shield/latentsync'
+```
+
+If the upstream runtime and 1.6 checkpoints already exist, run only the second
+command. It pins [sb1992/latentsync-mlx](https://github.com/sb1992/latentsync-mlx)
+at `8370f1ff2b7c240c9ea78cbeb134c254336f6806`, converts the UNet and local SD VAE,
+and checks strict weight loading. MLX weights are stored in
+`/Volumes/T7 Shield/latentsync/checkpoints/mlx/`. For another location, set
+`OMLX_LATENTSYNC_HOME` in the server's environment to the directory containing
+`code/`, `mlx-code/`, `venv/`, and `checkpoints/`.
+
+This is a diffusion worker launched by oMLX, not a chat model. Its UNet and VAE
+run on MLX in FP16; Whisper, face detection and alignment use CPU libraries in
+the separate runtime. The integration corrects temporal GroupNorm, normalization
+epsilon and the DDIM schedule against the upstream 512 configuration. Attention
+heads of width 40 are padded to 64 for Metal's fused kernel without changing
+their scale. Original model weights are retained unchanged.
+
+The first version processes **one visible face** and skips ambiguous frames
+with multiple faces. It does not associate faces with diarized speakers in a
+meeting grid. Frames without a face and outside speech intervals pass through;
+the output is encoded at 25 fps. Processing streams 16 frames at a time, rather
+than keeping an entire movie in memory. This is offline processing, not realtime.
+The API flag is `"lipsync": true` on the existing
+`POST /v1/audio/speech/transcription` request with `"mode": "dub"`.
+Cancellation terminates the worker and FFmpeg. Updated Python/UI files must be
+included when rebuilding the native app; restart the server to load them.
+
+After a failed lip-sync attempt, **«Повторити синхронізацію губ»** reuses the
+kept dub without rerunning ASR, translation or TTS. The authenticated endpoint
+is `POST /v1/audio/speech/transcription/lipsync` with `audio_id` and optional
+`spans` (the fitted `stats.speech_spans` from the dubbing result). The worker
+receives its own venv environment, without the app's `PYTHONHOME`/`PYTHONPATH`.
+On failure, bounded stderr and job diagnostics are retained beside the kept
+recording as `<audio_id>.lipsync-error.log` and `<audio_id>.lipsync-error.json`.
+
+Dub previews and downloads stream directly from disk, including multi-gigabyte
+videos. The UI first requests a signed URL scoped to one recording and file kind;
+media elements can then use HTTP ranges without buffering the whole file into a
+JavaScript Blob. API keys stay in the authenticated URL-issuance request, and
+media links expire after six hours. The existing authenticated file endpoint
+remains available for API clients.
+
+Meeting transcription and translation SSE responses send keep-alive comments
+every ten seconds while analysis or translation is waiting. This keeps remote
+HTTPS proxy connections active even when no transcript text is ready yet.
+Disconnecting cancels the pending stream and releases its temporary upload.
+
 ### macOS App
 
 Launch oMLX from your Applications folder. The Welcome screen guides you through three steps - model directory, server start, and first model download. That's it. To connect OpenClaw, OpenCode, Codex, Hermes Agent, Copilot, or DeepSeek Harness, see [Integrations](#integrations).

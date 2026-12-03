@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from omlx.transcription.diarization import transcription_events
-from omlx.transcription.translation import check_language, parse_translation, translate_turns, translation_options, available_translation_models
+from omlx.transcription.translation import (check_language, parse_translation, translate_turns,
+    translation_options, available_translation_models, translation_response_format)
 
 
 class TranslationTests(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +52,54 @@ class TranslationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'кількість'):
             parse_translation('{"id": 0, "text": "Dziękuję."}', [{'id': 0}, {'id': 1}])
 
+    def test_structured_envelope_preserves_quotes_backslashes_newlines_and_references(self):
+        text = 'Він сказав "готово".\nC:\\work\\new.json — https://Host/A%2Fb?ID=AbC#part[1]'
+        response = json.dumps({'translations': [{'id': 4, 'text': text}]}, ensure_ascii=False)
+        self.assertEqual(parse_translation(response, [{'id': 4}]), [text])
+
+    def test_structured_envelope_never_bypasses_turn_validation(self):
+        batch = [{'id': 3}, {'id': 9}]
+        for values in ([], [{'id': 3, 'text': 'ok'}],
+                       [{'id': 9, 'text': 'ok'}, {'id': 3, 'text': 'ok'}],
+                       [{'id': 3, 'text': 'ok'}, {'id': 3, 'text': 'ok'}],
+                       [{'id': 3, 'text': 'ok'}, {'id': 9, 'text': ' '}],
+                       [{'id': 3, 'text': 'ok'}, {'id': 9, 'text': '<spk:2>other'}]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                parse_translation(json.dumps({'translations': values}), batch)
+
+    def test_response_schema_constrains_shape_count_and_allowed_ids(self):
+        from jsonschema import Draft202012Validator
+        output = translation_response_format([{'id': 3}, {'id': 9}])
+        self.assertEqual(output['type'], 'json_schema')
+        self.assertTrue(output['json_schema']['strict'])
+        validator = Draft202012Validator(output['json_schema']['schema'])
+        valid = {'translations': [{'id': 3, 'text': 'Cześć'}, {'id': 9, 'text': 'Tak'}]}
+        self.assertTrue(validator.is_valid(valid))
+        for invalid in (valid['translations'], {'translations': valid['translations'][:1]},
+                        {'translations': valid['translations'] * 2},
+                        {'translations': [{'id': 3, 'text': 'ok'}, {'id': 8, 'text': 'ok'}]},
+                        {'translations': [{'id': 3, 'text': 'ok'}, {'id': 9, 'text': ''}]},
+                        {**valid, 'extra': 'explanation'}):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(validator.is_valid(invalid))
+
+    async def test_malformed_json_is_retried_with_schema_and_exact_ids(self):
+        malformed = '[{"id": 0 "text": "Cześć"}]'
+        client, module = self.fake_client([])
+        contents = [malformed, json.dumps({'translations': [{'id': 0, 'text': 'Cześć'}]})]
+        client.post.side_effect = [Mock(json=Mock(return_value={'choices': [
+            {'finish_reason': 'stop', 'message': {'content': content}}]})) for content in contents]
+        turns = [{'speaker': 7, 'text': 'Hello'}]
+        with patch.dict(sys.modules, {'httpx': module}):
+            result = await translate_turns(turns, 'Polish')
+        self.assertEqual(result, [{'speaker': 7, 'text': 'Cześć'}])
+        self.assertEqual(turns[0]['text'], 'Hello')
+        self.assertEqual(client.post.await_count, 2)
+        for call in client.post.await_args_list:
+            payload = call.kwargs['json']
+            self.assertEqual(payload['response_format'], translation_response_format([{'id': 0}]))
+            self.assertIn('"translations"', payload['messages'][0]['content'])
+
     async def test_single_turn_object_keeps_original_speaker_without_retry(self):
         client, module = self.fake_client([{'id': 0, 'text': 'Dziękuję za obejrzenie.'}])
         with patch.dict(sys.modules, {'httpx': module}):
@@ -62,6 +111,25 @@ class TranslationTests(unittest.IsolatedAsyncioTestCase):
         with patch('omlx.transcription.translation.detect_language', return_value={'en': .99, 'pl': .01}):
             with self.assertRaisesRegex(ValueError, 'визначено мову en'):
                 await check_language('This is English speech and it must not be accepted as a Polish translation.', 'Polish')
+
+    async def test_long_urls_are_preserved_in_translation_and_ignored_by_detector(self):
+        url = 'https://Example.com/Project/DevelopmentDocumentation?session=WednesdayMeeting'
+        short = 'Відкрийте сторінку'
+        ukrainian = 'Будь ласка, перегляньте документацію перед початком наступної наради.'
+        english = 'Please review the latest documentation before the next team meeting.'
+        output = f'{ukrainian} {url}'
+        _, module = self.fake_client([[{'id': 0, 'text': output}]])
+        with patch.dict(sys.modules, {'httpx': module}), patch(
+                'omlx.transcription.translation.detect_language', side_effect=[{'uk': .99}, {'en': .99}]
+        ) as detector:
+            await check_language(f'{short} {url}', 'Ukrainian')
+            detector.assert_not_called()
+            result = await translate_turns([{'text': f'{english} {url}'}], 'Ukrainian')
+            self.assertEqual(result, [{'text': output}])
+            self.assertEqual(detector.call_args.args[0].strip(), ukrainian)
+            with self.assertRaisesRegex(ValueError, 'визначено мову en'):
+                await check_language(f'{english} {url}', 'Ukrainian')
+            self.assertEqual(detector.call_args.args[0].strip(), english)
 
     def test_dropped_reordered_or_invented_turns_are_rejected(self):
         batch = [{'id': 0}, {'id': 1}]
@@ -103,6 +171,45 @@ class TranslationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, 'не пройшов перевірку'):
                 await translate_turns([{'text': 'Hello'}], 'Polish')
         self.assertEqual(client.post.await_count, 2)
+
+    async def test_single_turn_language_rejection_retries_with_default_model(self):
+        source = {'speaker': 4, 'text': 'We will review the documentation before tomorrow’s meeting.'}
+        texts = [source['text'], 'Yarınki toplantıdan önce belgeleri incelemek için zaman ayıracağız.',
+                 'Завтра перед нарадою ми знайдемо час, щоб переглянути документацію.']
+        for fallback_language in ('uk', 'tr'):
+            with self.subTest(fallback_language=fallback_language):
+                client, module = self.fake_client([[{'id': 0, 'text': text}] for text in texts])
+                with patch.dict(sys.modules, {'httpx': module}), patch.dict(
+                        'os.environ', {'TRANSLATION_MODEL': 'server-default'}), patch(
+                        'omlx.transcription.translation.detect_language',
+                        side_effect=[{'en': .99}, {'tr': .99}, {fallback_language: .99}]):
+                    options = {'model': 'selected', 'context': 'GLOSSARY', 'turn_contexts': ['VISIBLE REFERENCE']}
+                    if fallback_language == 'uk':
+                        turns = await translate_turns([source], 'Ukrainian', **options)
+                        self.assertEqual(turns, [{**source, 'text': texts[-1]}])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'визначено мову tr'):
+                            await translate_turns([source], 'Ukrainian', **options)
+                calls = [call.kwargs['json'] for call in client.post.await_args_list]
+                self.assertEqual([call['model'] for call in calls], ['selected', 'selected', 'server-default'])
+                for key in ('messages', 'response_format'):
+                    self.assertEqual(calls[0][key], calls[-1][key])
+
+    async def test_invalid_json_after_wrong_language_retries_with_default_model(self):
+        source = 'We will review the new documentation before tomorrow’s meeting.'
+        accepted = 'Ми переглянемо нову документацію перед завтрашньою нарадою.'
+        broken = '{\n  "translations": [\n    {"id": 0, "text": "Незавершена репліка'
+        client, module = self.fake_client([[{'id': 0, 'text': source}], [], [{'id': 0, 'text': accepted}]])
+        responses = list(client.post.side_effect)
+        responses[1].json.return_value['choices'][0]['message']['content'] = broken
+        client.post.side_effect = responses
+        with patch.dict(sys.modules, {'httpx': module}), patch.dict(
+                'os.environ', {'TRANSLATION_MODEL': 'server-default'}), patch(
+                'omlx.transcription.translation.detect_language', side_effect=[{'en': .99}, {'uk': .99}]):
+            result = await translate_turns([{'speaker': 12, 'text': source}], 'Ukrainian', model='selected')
+        self.assertEqual(result, [{'speaker': 12, 'text': accepted}])
+        self.assertEqual([call.kwargs['json']['model'] for call in client.post.await_args_list],
+                         ['selected', 'selected', 'server-default'])
 
     async def test_omitted_short_turn_is_recovered_individually(self):
         turns = [{'speaker': 7, 'text': 'Hello'}, {'speaker': 2, 'text': 'Yes'}]

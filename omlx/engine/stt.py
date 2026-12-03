@@ -15,6 +15,7 @@ import gc
 import logging
 import threading
 from collections.abc import AsyncIterator
+from contextlib import closing
 from typing import Any
 
 import mlx.core as mx
@@ -27,6 +28,7 @@ from .base import BaseNonStreamingEngine
 logger = logging.getLogger(__name__)
 
 REALTIME_SAMPLE_RATE = 16000
+SAA_UPLOAD_WINDOW_SECONDS = 90
 
 
 # Lowercase full-names are needed for Qwen3-ASR-style prompt builders whose
@@ -226,6 +228,39 @@ def _split_audio_segments(
     elif len(tail) > 0:
         segments[-1] = np.concatenate([segments[-1], tail])
     return segments
+
+
+class _IncompleteSAAWindow(RuntimeError):
+    pass
+
+
+def _decode_saa_upload_window(model, speakers, samples, options):
+    from ..transcription.diarization import _trim_repetition_loop
+
+    if options["max_tokens"] <= 0:
+        raise _IncompleteSAAWindow()
+    checkpoint = speakers.checkpoint() if speakers is not None else None
+    for attempt in range(2):
+        if attempt:
+            if speakers is not None:
+                speakers.restore(checkpoint)
+            options = {**options, "repetition_penalty": 1.1}
+        if speakers is None:
+            result = model.generate(samples, **options)
+            text, tokens = result.text, result.generation_tokens
+        else:
+            parts, tokens = [], 0
+            with closing(speakers.generate(model, samples, **options)) as chunks:
+                for chunk in chunks:
+                    parts.append(chunk.text)
+                    tokens = chunk.generation_tokens
+            text = "".join(parts)
+        text = text.strip()
+        if tokens < options["max_tokens"] and not _trim_repetition_loop(text)[1]:
+            if speakers is not None:
+                text = speakers.relabel(text)
+            return text, None, tokens
+    raise _IncompleteSAAWindow()
 
 
 # ---------------------------------------------------------------------------
@@ -890,17 +925,18 @@ class STTEngine(BaseNonStreamingEngine):
         if self._model is None:
             raise RuntimeError("Engine not started. Call start() first.")
 
-        # Fork modification: use segmented Nemotron ASR without resetting SAA.
+        # File uploads can bound each SAA decode while preserving speaker state.
         from ..transcription.runtime import is_nemotron_model
         # Fork modification: a live mic session passes one StreamingSpeakerSession
         # so consecutive SAA chunks share the Sortformer speaker state.
         speaker_session = kwargs.pop('speaker_session', None)
+        windowed_saa = kwargs.pop('windowed_saa', False)
         if speaker_session is not None and (
                 not is_nemotron_model(self._model) or kwargs.get('task') != 'saa'):
             speaker_session = None
-        if is_nemotron_model(self._model) and kwargs.get('task') not in ('saa', 'translate'):
+        if is_nemotron_model(self._model) and (windowed_saa or kwargs.get('task') not in ('saa', 'translate')):
             iterator = self._transcribe_stream_segmented(
-                audio_path, language=language, prompt=prompt, **kwargs
+                audio_path, language=language, prompt=prompt, windowed_saa=windowed_saa, **kwargs
             )
             try:
                 async for chunk in iterator:
@@ -1029,6 +1065,8 @@ class STTEngine(BaseNonStreamingEngine):
         audio_path: str,
         language: str | None = None,
         prompt: str | None = None,
+        *,
+        windowed_saa: bool = False,
         **kwargs,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream a long file as sequential full-quality segment decodes.
@@ -1056,9 +1094,16 @@ class STTEngine(BaseNonStreamingEngine):
         samples = await loop.run_in_executor(
             get_mlx_executor(), lambda: _load_audio_samples(audio_path)
         )
-        segments = _split_audio_segments(samples, REALTIME_SAMPLE_RATE)
+        segments = _split_audio_segments(
+            samples, REALTIME_SAMPLE_RATE,
+            segment_seconds=SAA_UPLOAD_WINDOW_SECONDS if windowed_saa else 30,
+        )
         from ..transcription.runtime import is_nemotron_model
         is_nemotron = is_nemotron_model(model)
+        speaker_windows = None
+        if windowed_saa and len(segments) > 1:
+            from ..transcription.streaming_saa import StreamingSpeakerSession
+            speaker_windows = StreamingSpeakerSession()
 
         # Segment deltas are plain text; timestamps are meaningless across
         # independently decoded segments.
@@ -1071,8 +1116,9 @@ class STTEngine(BaseNonStreamingEngine):
         )
         emitted_any = False
         text_len = 0
+        generated = 0
         try:
-            for segment in segments:
+            for index, segment in enumerate(segments):
                 def _decode_segment(segment=segment):
                     gen_kwargs = dict(kwargs)
                     if is_nemotron:
@@ -1087,16 +1133,22 @@ class STTEngine(BaseNonStreamingEngine):
                     if generate_language is not None:
                         gen_kwargs["language"] = generate_language
                     gen_kwargs.update(_map_stt_prompt_kwargs(model, prompt))
+                    if windowed_saa:
+                        remaining = kwargs.get("max_tokens", 32768) - generated
+                        gen_kwargs["max_tokens"] = min(remaining, gen_kwargs["max_tokens"])
+                        return _decode_saa_upload_window(model, speaker_windows, segment, gen_kwargs)
                     result = model.generate(segment, **gen_kwargs)
                     text = getattr(result, "text", "") or ""
                     lang = _normalize_result_language(
                         getattr(result, "language", None)
                     )
-                    return text, lang
+                    return text, lang, 0
 
-                text, lang = await loop.run_in_executor(
-                    get_mlx_executor(), _decode_segment
-                )
+                try:
+                    text, lang, tokens = await loop.run_in_executor(get_mlx_executor(), _decode_segment)
+                except _IncompleteSAAWindow as exc:
+                    raise RuntimeError(f'Не вдалося повністю розпізнати фрагмент {index + 1} з {len(segments)}.') from exc
+                generated += tokens
                 if not text:
                     continue
                 if emitted_any and not text[:1].isspace():
@@ -1107,7 +1159,8 @@ class STTEngine(BaseNonStreamingEngine):
                     "text": text,
                     "language": lang or language,
                     "prompt_tokens": 0,
-                    "generation_tokens": 0,
+                    "generation_tokens": generated,
+                    **({"windowed_saa": True} if windowed_saa else {}),
                 }
         finally:
             await self._finish_activity(activity_id)

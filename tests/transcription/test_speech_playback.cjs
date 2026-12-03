@@ -24,7 +24,10 @@ const tick=()=>new Promise(r=>setTimeout(r,5));
 const first=(async()=>{
     let push;
     const body=new ReadableStream({start(c){push=c;}});
-    global.fetch=async()=>new Response(body,{status:200});
+    global.fetch=async(_url,options)=>{
+        assert.equal(JSON.parse(options.body).verify_speech,true);
+        return new Response(body,{status:200});
+    };
     const running=app.speakTranscription(msg);
     push.enqueue(new TextEncoder().encode(part(1))); await tick();
     assert.deepEqual(starts,[0.1]);
@@ -62,7 +65,7 @@ const first=(async()=>{
 // Dubbing: posts mode 'dub', keeps the result with the message, fetches files with the key.
 first.then(async()=>{
     const app2={...methods,speechAudio:{},speechBusy:{},speechError:{},speechProgress:{},speechPlayback:{},dubPreview:{},dubLoading:{},
-        fillerPauses:true,getApiKey:()=>'k',saved:0,saveCurrentChat(){this.saved++;}};
+        fillerPauses:true,speechModel:'OmniVoice-bfloat16',verifySpeech:false,getApiKey:()=>'k',saved:0,saveCurrentChat(){this.saved++;}};
     const msg2={id:'m2',_transcriptionMeta:{audio_id:'b'.repeat(32),stt_model:'n',language:'en',translation_annotations:[]}};
     let sent;
     global.fetch=async(url,options)=>{sent={url,body:JSON.parse(options.body)};
@@ -71,13 +74,25 @@ first.then(async()=>{
             .map(x=>JSON.stringify(x)).join('\n')+'\n',{status:200});};
     await app2.dubTranscription(msg2);
     assert.equal(sent.body.mode,'dub'); assert.equal(sent.body.use_translation,true);
+    assert.equal(sent.body.tts_model,'OmniVoice-bfloat16');
+    assert.equal(sent.body.verify_speech,false);
     assert.equal(msg2._transcriptionMeta.dub.video_url,'/v'); assert.equal(app2.saved,1);
     assert.equal(app2.speechBusy.m2,false); assert.equal(app2.speechError.m2,'');
-    let headers;
-    global.fetch=async(url,options)=>{headers=options.headers;return new Response(new Blob(['x']),{status:200});};
-    global.URL.createObjectURL=()=>'blob:dub';
+    let headers, requested;
+    const mediaUrl='/v1/audio/transcription-media/'+'b'.repeat(32)+'/video?token=scoped';
+    global.fetch=async(url,options)=>{requested={url,options};headers=options.headers;
+        return new Response(JSON.stringify({url:mediaUrl,filename:'dub-video.mp4',bytes:3*1024**3}),{status:200});};
+    global.URL.createObjectURL=()=>{throw new Error('large dubs must not be buffered into a Blob');};
     await app2.openDub(msg2,'video',false);
-    assert.equal(headers.Authorization,'Bearer k'); assert.deepEqual(app2.dubPreview.m2,{kind:'video',url:'blob:dub'});
+    assert.equal(headers.Authorization,'Bearer k'); assert.deepEqual(app2.dubPreview.m2,{kind:'video',url:mediaUrl});
+    assert.equal(requested.url,'/v/access'); assert.equal(requested.options.method,'POST');
+    assert.equal(JSON.parse(requested.options.body).download,false);
+    let clicked;
+    global.document={createElement:()=>({click(){clicked=this;},remove(){}}),body:{appendChild(){}}};
+    await app2.openDub(msg2,'video',true);
+    assert.equal(clicked.href,mediaUrl); assert.equal(clicked.download,'dub-video.mp4');
+    assert.equal(JSON.parse(requested.options.body).download,true);
+    assert(page.includes('controls preload="metadata"'));
     assert(page.includes('@click="dubTranscription(msg)"'));
     assert(page.includes('this.dubAuto && translate && isVideo'),'a translated video is dubbed right after its transcript');
     assert(page.includes('x-model="dubAuto"'));

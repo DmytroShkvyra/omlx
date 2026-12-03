@@ -44,6 +44,16 @@ const make=()=>({...methods,currentModel:'Nemotron-3.5-Transcribe-30B-A4B-MLX',
     assert.equal(request.form.get('target_language'),'Polish');
     assert.equal(request.form.has('visual_enabled'),false,'Audio-only request must remain unchanged');
     assert.equal(app.chats.test.messages.at(-1).content,'Translated');
+    const modelError = 'Model \'Nemotron\' not found.';
+    for (const [payload, message] of [
+        [{error: {message: modelError}}, modelError],
+        [{detail: 'Not Found'}, 'chat.error.asr_not_available'],
+    ]) {
+        global.fetch=async()=>Response.json(payload,{status:404});
+        restored.uploadAudio={file,filename:file.name,size:file.size};
+        await restored.sendTranscriptionMessage();
+        assert.equal(restored.chats.test.messages.at(-1).content,'Error: '+message);
+    }
     assert(page.includes('x-model="translationModel"'));assert(page.includes('x-model="translationContext"'));
     assert(page.includes('maxlength="6000"'));
     console.log('PASS: translation settings discovery, persistence, failure, file transport and settings locked at send');

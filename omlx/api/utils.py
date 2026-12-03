@@ -18,6 +18,8 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Inkling's chat template renders history reasoning_content back into
     # <|content_thinking|> blocks.
     "inkling",
+    "inkling2",
+    "inkling2_loop",
     "inkling_mm_model",
     # Muse Glimmer's chat template renders history reasoning_content into
     # <|start|>assistant to=self<|message|> blocks.

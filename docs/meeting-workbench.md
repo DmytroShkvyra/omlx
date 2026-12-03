@@ -77,6 +77,23 @@ and their existing authentication. There is no startup template patcher or
 separate prototype launcher. ASR, translation and vision share one model pool.
 Without visual input, the audio workflow stays unchanged.
 
+## Inkling 2 Mini
+
+The fork backports the Inkling 2 runtime from upstream oMLX 0.8.1
+(`13fd0c9d`), including the `inkling2_loop` architecture, image processor,
+reasoning parser and bundled DSpark draft. It runs
+`mlx-community/Inkling-2-Mini-oQ4e-mtp` on the existing MLX 0.32.4 runtime;
+no system Python package upgrade or new model download is required.
+Lightning MTP can be enabled in Model Settings when `mtp.safetensors` is
+present. Restart the rebuilt app and reload models after upgrading to clear
+any cached unsupported-architecture failure. The native shell retains the
+fork's 0.7.3 version; this is a runtime backport, not a full upstream upgrade.
+
+Validation: 34 Inkling runtime tests and 746 loading/discovery/parser/drafter
+regressions pass on Apple Silicon. A separate API server was verified against
+the actual oQ4e checkpoint with text and image input and Lightning MTP enabled.
+The existing native app builder copies these Python modules into the bundle.
+
 ## Install and launch from this fork
 
 On an Apple Silicon Mac with macOS 15+, Python 3.11–3.13 and FFmpeg:
