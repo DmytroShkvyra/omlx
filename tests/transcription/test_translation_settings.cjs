@@ -70,7 +70,10 @@ const make=()=>({...methods,currentModel:'Nemotron-3.5-Transcribe-30B-A4B-MLX',
     assert.equal(summary.model, 'Inkling-2-Mini-oQ4e-mtp');
     assert.match(summary.messages[0].content, /^Випиши рішення/);
     assert.equal(JSON.parse(summary.messages[1].content).transcript, 'Усі фрагменти');
-    assert.equal(app.chats.test.messages.at(-1).content, '### Постобробка транскрипції\n\nРішення');
+    const output = app.chats.test.messages.at(-1);
+    assert.equal(output, dub.message);
+    assert.equal(output.content, 'Усі фрагменти');
+    assert.equal(app.transcriptionOutput(output), 'Усі фрагменти\n\n### Постобробка транскрипції\n\nРішення');
     const modelError = 'Model \'Nemotron\' not found.';
     for (const [payload, message] of [
         [{error: {message: modelError}}, modelError],

@@ -1619,7 +1619,7 @@
                             </template>
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
-                                x-html="renderMarkdown(msg._transcription ? formatTranscriptionHeadings(msg.content) : msg.content)"></div>
+                                x-html="renderMarkdown(msg._transcription ? transcriptionOutput(msg) : msg.content)"></div>
                         </div>
 
                         <!-- Built-in web tool activity card (search sources / fetched page).
@@ -1834,48 +1834,48 @@
                             <p x-show="msg._postprocessBusy" class="text-xs" role="status">Виконую постобробку транскрипції…</p>
                             <p x-show="msg._postprocessError" class="text-xs" style="color:var(--text-danger)"
                                 x-text="msg._postprocessError"></p>
-                            <template x-for="recording in [recordingForMessage(msg, index)].filter(Boolean)" :key="recording.id">
-                                <div x-init="restoreKeptDub(recording)"
-                                    x-show="speechAudio[recording.id] || isSpeechBusy(recording) || speechError[recording.id] || speechPlayback[recording.id] || recording._transcriptionMeta.dub || recording._transcriptionMeta.part_count > 1"
+                            <template x-if="msg._transcriptionMeta?.audio_id">
+                                <div x-init="restoreKeptDub(msg)"
+                                    x-show="speechAudio[msg.id] || isSpeechBusy(msg) || speechError[msg.id] || speechPlayback[msg.id] || msg._transcriptionMeta.dub || msg._transcriptionMeta.part_count > 1"
                                     class="mb-2 flex flex-col gap-1 rounded-lg border border-line px-3 py-2">
-                                    <div x-show="isSpeechBusy(recording) || speechPlayback[recording.id]" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
-                                        <span class="inline-block w-2 h-2 rounded-full" :class="speechPlayback[recording.id]?.state === 'paused' ? '' : 'animate-pulse'" style="background:var(--accent, #4f8cff)"></span>
+                                    <div x-show="isSpeechBusy(msg) || speechPlayback[msg.id]" class="flex items-center gap-2 text-xs" style="color:var(--text-secondary)">
+                                        <span class="inline-block w-2 h-2 rounded-full" :class="speechPlayback[msg.id]?.state === 'paused' ? '' : 'animate-pulse'" style="background:var(--accent, #4f8cff)"></span>
                                         <div class="flex flex-col min-w-0">
-                                            <span x-show="isSpeechBusy(recording)" x-text="speechProgress[recording.id] || 'Озвучую клонованими голосами мовців…'"></span>
-                                            <span x-show="speechPlayback[recording.id] && speechPlayback[recording.id].state !== 'waiting'">
-                                                <span x-text="'Відтворення ' + speechClock(speechPlayback[recording.id]?.position) + ' / ' + speechClock(speechPlayback[recording.id]?.total)"></span>
-                                                <span x-show="speechPlayback[recording.id]?.state === 'buffering'"> · чекаю на наступну частину…</span>
-                                                <span x-show="speechPlayback[recording.id]?.state === 'paused'"> · пауза</span>
-                                                <span x-show="speechPlayback[recording.id]?.state === 'blocked'" style="color:var(--text-danger)"> · браузер призупинив звук, натисніть «Продовжити»</span>
+                                            <span x-show="isSpeechBusy(msg)" x-text="speechProgress[msg.id] || 'Озвучую клонованими голосами мовців…'"></span>
+                                            <span x-show="speechPlayback[msg.id] && speechPlayback[msg.id].state !== 'waiting'">
+                                                <span x-text="'Відтворення ' + speechClock(speechPlayback[msg.id]?.position) + ' / ' + speechClock(speechPlayback[msg.id]?.total)"></span>
+                                                <span x-show="speechPlayback[msg.id]?.state === 'buffering'"> · чекаю на наступну частину…</span>
+                                                <span x-show="speechPlayback[msg.id]?.state === 'paused'"> · пауза</span>
+                                                <span x-show="speechPlayback[msg.id]?.state === 'blocked'" style="color:var(--text-danger)"> · браузер призупинив звук, натисніть «Продовжити»</span>
                                             </span>
                                         </div>
                                         <div class="ml-auto flex items-center gap-1.5">
-                                            <button x-show="speechPlayback[recording.id] && ['paused', 'blocked'].includes(speechPlayback[recording.id].state)" @click="resumeSpeech(recording)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Продовжити</button>
-                                            <button x-show="speechPlayback[recording.id] && ['playing', 'buffering'].includes(speechPlayback[recording.id].state)" @click="pauseSpeech(recording)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Пауза</button>
-                                            <button @click="stopSpeech(recording)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Зупинити</button>
+                                            <button x-show="speechPlayback[msg.id] && ['paused', 'blocked'].includes(speechPlayback[msg.id].state)" @click="resumeSpeech(msg)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Продовжити</button>
+                                            <button x-show="speechPlayback[msg.id] && ['playing', 'buffering'].includes(speechPlayback[msg.id].state)" @click="pauseSpeech(msg)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Пауза</button>
+                                            <button @click="stopSpeech(msg)" class="px-2 py-0.5 rounded border border-line text-xs hover:bg-surface-alt">Зупинити</button>
                                         </div>
                                     </div>
-                                    <div x-show="speechError[recording.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[recording.id]"></div>
-                                    <!-- Playing the full recording ends the live playback, so the two never overlap. -->
-                                    <audio x-show="speechAudio[recording.id]" controls :src="speechAudio[recording.id] || ''" @play="stopSpeech(recording)" class="w-full"></audio>
-                                    <div x-show="recording._transcriptionMeta?.part_count > 1 && recording._transcriptionMeta?.audio_id" class="flex flex-wrap items-center gap-2 text-xs">
-                                        <button @click="openDub(recording, 'source', false, msg.id)" :disabled="!!dubLoading[recording.id]"
+                                    <div x-show="speechError[msg.id]" class="text-xs" style="color:var(--text-danger)" x-text="speechError[msg.id]"></div>
+                                    <!-- Playing the full msg ends the live playback, so the two never overlap. -->
+                                    <audio x-show="speechAudio[msg.id]" controls :src="speechAudio[msg.id] || ''" @play="stopSpeech(msg)" class="w-full"></audio>
+                                    <div x-show="msg._transcriptionMeta?.part_count > 1 && msg._transcriptionMeta?.audio_id" class="flex flex-wrap items-center gap-2 text-xs">
+                                        <button @click="openDub(msg, 'source', false)" :disabled="!!dubLoading[msg.id]"
                                             class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Відкрити об’єднаний запис</button>
-                                        <button @click="openDub(recording, 'source', true)" :disabled="!!dubLoading[recording.id]"
+                                        <button @click="openDub(msg, 'source', true)" :disabled="!!dubLoading[msg.id]"
                                             class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити об’єднаний запис</button>
                                     </div>
-                                    <div x-show="recording._transcriptionMeta?.dub" class="flex flex-col gap-1.5 text-xs" style="color:var(--text-secondary)">
+                                    <div x-show="msg._transcriptionMeta?.dub" class="flex flex-col gap-1.5 text-xs" style="color:var(--text-secondary)">
                                         <div class="flex flex-wrap items-center gap-1.5">
-                                            <span x-text="'Озвучка під відео (' + speechClock(recording._transcriptionMeta?.dub?.seconds) + ')' + (recording._transcriptionMeta?.dub?.video_url ? '' : ' — лише звукова доріжка')"></span>
-                                            <button x-show="recording._transcriptionMeta?.dub?.video_url" @click="openDub(recording, 'video', false, msg.id)" :disabled="!!dubLoading[recording.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Переглянути відео</button>
-                                            <button @click="openDub(recording, 'audio', false, msg.id)" :disabled="!!dubLoading[recording.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Прослухати озвучку</button>
-                                            <button x-show="recording._transcriptionMeta?.dub?.video_url" @click="openDub(recording, 'video', true)" :disabled="!!dubLoading[recording.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити відео</button>
-                                            <button x-show="recording._transcriptionMeta?.dub?.video_url && !recording._transcriptionMeta?.dub?.synced && !recording._transcriptionMeta?.dub?.stats?.lipsync" @click="dubTranscription(recording, null, true)" :disabled="isSpeechBusy(recording)" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Повторити синхронізацію губ</button>
-                                            <button x-show="recording._transcriptionMeta?.dub?.original_video_url" @click="openDub(recording, 'original', true)" :disabled="!!dubLoading[recording.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Відео без синхронізації губ</button>
-                                            <button @click="openDub(recording, 'audio', true)" :disabled="!!dubLoading[recording.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити доріжку (WAV)</button>
-                                            <span x-show="dubLoading[recording.id]">Завантажую…</span>
+                                            <span x-text="'Озвучка під відео (' + speechClock(msg._transcriptionMeta?.dub?.seconds) + ')' + (msg._transcriptionMeta?.dub?.video_url ? '' : ' — лише звукова доріжка')"></span>
+                                            <button x-show="msg._transcriptionMeta?.dub?.video_url" @click="openDub(msg, 'video', false)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Переглянути відео</button>
+                                            <button @click="openDub(msg, 'audio', false)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Прослухати озвучку</button>
+                                            <button x-show="msg._transcriptionMeta?.dub?.video_url" @click="openDub(msg, 'video', true)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити відео</button>
+                                            <button x-show="msg._transcriptionMeta?.dub?.video_url && !msg._transcriptionMeta?.dub?.synced && !msg._transcriptionMeta?.dub?.stats?.lipsync" @click="dubTranscription(msg, null, true)" :disabled="isSpeechBusy(msg)" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Повторити синхронізацію губ</button>
+                                            <button x-show="msg._transcriptionMeta?.dub?.original_video_url" @click="openDub(msg, 'original', true)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Відео без синхронізації губ</button>
+                                            <button @click="openDub(msg, 'audio', true)" :disabled="!!dubLoading[msg.id]" class="px-2 py-0.5 rounded border border-line hover:bg-surface-alt">Завантажити доріжку (WAV)</button>
+                                            <span x-show="dubLoading[msg.id]">Завантажую…</span>
                                         </div>
-                                        <span x-show="recording._transcriptionMeta?.dub?.stats?.lipsync" x-text="'Синхронізовано ' + (recording._transcriptionMeta?.dub?.stats?.lipsync?.synced || 0) + ' кадрів; із кількома обличчями пропущено: ' + (recording._transcriptionMeta?.dub?.stats?.lipsync?.ambiguous || 0)"></span>
+                                        <span x-show="msg._transcriptionMeta?.dub?.stats?.lipsync" x-text="'Синхронізовано ' + (msg._transcriptionMeta?.dub?.stats?.lipsync?.synced || 0) + ' кадрів; із кількома обличчями пропущено: ' + (msg._transcriptionMeta?.dub?.stats?.lipsync?.ambiguous || 0)"></span>
                                     </div>
                                     <video x-show="dubPreview[msg.id]?.kind === 'video'" controls preload="metadata" :src="dubPreview[msg.id]?.kind === 'video' ? dubPreview[msg.id].url : ''" class="w-full rounded"></video>
                                     <audio x-show="dubPreview[msg.id]?.kind === 'audio'" controls preload="metadata" :src="dubPreview[msg.id]?.kind === 'audio' ? dubPreview[msg.id].url : ''" class="w-full"></audio>
@@ -1904,7 +1904,7 @@
                             </template>
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
-                                x-html="renderMarkdown(msg._transcription ? formatTranscriptionHeadings(msg.content) : msg.content)"></div>
+                                x-html="renderMarkdown(msg._transcription ? transcriptionOutput(msg) : msg.content)"></div>
                         </div>
                     </div>
                 </template>
@@ -4504,7 +4504,7 @@
                     const loadedMessages = this.cloneData(historyChat?.messages || (this.currentChatId === chatId ? this.messages : [])) || [];
                     this.ensureMessageIds(loadedMessages);
                     this.chatSessions[chatId] = {
-                        messages: loadedMessages,
+                        messages: this.restorePostprocessOutput(loadedMessages),
                         model: historyChat?.model || (this.currentChatId === chatId ? this.currentModel : null),
                         systemPrompt: historyChat?.systemPrompt ?? (this.currentChatId === chatId
                             ? this.systemPrompt
@@ -5318,8 +5318,8 @@
 
     getCopyableMarkdown(msg) {
         if (!msg) return '';
-        const raw = typeof msg.content === 'string'
-            ? msg.content
+        const raw = msg._transcription
+            ? this.transcriptionOutput(msg)
             : this.getTextContent(msg.content);
         if (!raw) return '';
         const { cleanText } = this.extractThinking(raw);
@@ -6833,15 +6833,24 @@
         };
     },
 
-    recordingForMessage(msg, index) {
-        let recording = msg;
-        if (msg._postprocessFor) {
-            recording = this.messages.find(entry => entry.id === msg._postprocessFor);
-        } else if (msg.role === 'assistant' && typeof msg.content === 'string'
-                   && msg.content.startsWith('### Постобробка транскрипції\n\n')) {
-            recording = this.messages[index - 1];
-        }
-        return recording?._transcriptionMeta?.audio_id ? recording : null;
+    restorePostprocessOutput(messages) {
+        const heading = '### Постобробка транскрипції\n\n';
+        return messages.filter((msg, index) => {
+            const previous = messages[index - 1];
+            if (previous?._transcription && !previous._postprocessText && msg.role === 'assistant'
+                && !msg._transcription && typeof msg.content === 'string' && msg.content.startsWith(heading)) {
+                previous._postprocessText = msg.content.slice(heading.length);
+                return false;
+            }
+            return true;
+        });
+    },
+
+    transcriptionOutput(msg) {
+        const transcript = this.formatTranscriptionHeadings(msg.content);
+        return msg._postprocessText
+            ? transcript + '\n\n### Постобробка транскрипції\n\n' + msg._postprocessText
+            : transcript;
     },
 
     async restoreKeptDub(msg) {
@@ -7036,7 +7045,7 @@
         }
     },
 
-    async openDub(msg, kind, download, previewId = msg.id) {
+    async openDub(msg, kind, download) {
         // Authorize a scoped URL, then let the browser stream directly. A Blob
         // would buffer the entire video and can fail on multi-gigabyte meetings.
         const meta = msg?._transcriptionMeta;
@@ -7067,9 +7076,9 @@
                 link.download = access.filename || (kind === 'audio' ? 'dub-track.wav' : 'dub-video.mp4');
                 document.body.appendChild(link); link.click(); link.remove();
             } else {
-                if (this.dubPreview[previewId]?.url?.startsWith('blob:')) URL.revokeObjectURL(this.dubPreview[previewId].url);
+                if (this.dubPreview[msg.id]?.url?.startsWith('blob:')) URL.revokeObjectURL(this.dubPreview[msg.id].url);
                 const player = kind === 'source' ? (meta.has_video ? 'video' : 'audio') : kind === 'original' ? 'video' : kind;
-                this.dubPreview[previewId] = { kind: player, url: access.url };
+                set('dubPreview', { kind: player, url: access.url });
             }
         } catch (e) {
             set('speechError', 'Не вдалося отримати файл: ' + (e.message || e));
@@ -7295,8 +7304,7 @@
                 reader.releaseLock();
             }
             if (finish !== 'stop' || !text.trim()) throw new Error('Модель не завершила відповідь.');
-            chat.messages.push({id: this.newMessageId(), role: 'assistant', model: requestModel, _postprocessFor: message.id,
-                content: '### Постобробка транскрипції\n\n' + text.trim(), _perfVisible: false});
+            message._postprocessText = text.trim();
         } catch (e) {
             if (e.name !== 'AbortError') message._postprocessError = 'Постобробка: ' + (e.message || e);
         } finally {
