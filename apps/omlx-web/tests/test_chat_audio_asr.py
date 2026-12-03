@@ -47,7 +47,7 @@ class TestChatAsrTemplate:
 
     def test_audio_upload_uses_server_limit_and_openai_error_message(self, template):
         load_start = template.index("    loadAudioFile(file) {")
-        load_end = template.index("    removeAudio() {", load_start)
+        load_end = template.index("\n    },", load_start)
         load_audio = template[load_start:load_end]
         assert "file.size >" not in load_audio
         assert "const maxMb = 100" not in load_audio
