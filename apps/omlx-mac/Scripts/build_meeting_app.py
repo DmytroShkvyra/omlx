@@ -109,6 +109,16 @@ def main():
             run('/usr/bin/rsync', '-a', '--delete', '--exclude=__pycache__', '--exclude=*.pyc',
                 '--exclude=*.so', '--exclude=*.dylib', '--exclude=*.metallib',
                 '--exclude=csrc', '--exclude=include', str(source)+'/', str(destination)+'/')
+        kernel_source = ROOT/'omlx/custom_kernels'
+        kernel_destination = resources/'omlx/custom_kernels'
+        for artifact in sorted(kernel_source.rglob('*')):
+            if artifact.suffix not in ('.so', '.metallib'):
+                continue
+            destination = kernel_destination/artifact.relative_to(kernel_source)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(artifact, destination)
+            if artifact.suffix == '.so':
+                run('/usr/bin/codesign', *sign_flags, destination)
         packages = resources/python_layer
         run(sys.executable, '-m', 'pip', 'install', '--no-deps', '--only-binary=:all:',
             '--target', packages, 'opencv-python-headless>=4.10,<6')
