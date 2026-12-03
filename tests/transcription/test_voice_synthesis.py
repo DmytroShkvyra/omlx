@@ -112,6 +112,21 @@ class FakeSTT:
 
 
 class SynthesisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_solo_fragment_can_provide_a_reference(self):
+        text = 'Перевіримо озвучку.'
+        tts = FakeTTS()
+        stt = FakeSTT(tts)
+        probs = runs((10, [0, 1]), (4, [1]), (3, []), (5, [0, 1]))
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as folder, patch(
+                'omlx.transcription.voice_synthesis.speaker_activity', return_value=probs):
+            recording = Path(folder) / 'r.wav'
+            sf.write(recording, np.full(16000 * 2, 0.1, dtype=np.float32), 16000)
+            await synthesize(stt, types.SimpleNamespace(_model=tts), recording,
+                             {'annotations': [{'text': text}]}, verify_speech=False)
+
+        self.assertEqual(tts.references, [0.32])
+        self.assertEqual(tts.calls, [(text, 'codes-1', 'зразок 1')])
+
     async def test_optional_verification_skips_asr_and_does_not_cache_unchecked_audio(self):
         text = 'Перевіримо повний текст українською.'
         meta = {'annotations': [{'text': text}]}

@@ -92,7 +92,7 @@ def speaker_activity(model, samples):
     return np.concatenate(out, axis=0) if out else np.zeros((0, 8), dtype=np.float32)
 
 
-def reference_spans(probs, threshold=0.5):
+def reference_spans(probs, threshold=0.5, *, min_seconds=1.0):
     """{slot: (start_s, end_s)}: the longest stretch where only that slot is active."""
     if probs.shape[0] == 0:
         return {}
@@ -110,7 +110,7 @@ def reference_spans(probs, threshold=0.5):
                     best = (run_start, index)
                 run_start = None
         length = (best[1] - best[0]) * FRAME_SECONDS
-        if length >= 1.0:
+        if length > 0 and length >= min_seconds:
             start = best[0] * FRAME_SECONDS
             spans[slot] = (start, start + min(length, REFERENCE_MAX_SECONDS))
     return spans
@@ -243,25 +243,34 @@ class Voices:
         self.probs = await self.loop.run_in_executor(self.executor, speaker_activity,
                                                      self.stt_engine._model, samples)
         self.spans = reference_spans(self.probs)
+        short = not self.spans
+        if short:
+            self.spans = reference_spans(self.probs, min_seconds=0)
         if not self.spans:
-            raise ValueError('У записі не знайдено мовлення для зразка голосу.')
+            raise ValueError('Не знайдено фрагмента, де говорить лише один мовець. '
+                             'Для клонування голосу потрібне мовлення без накладання голосів.')
         self.fallback = max(self.spans, key=lambda slot: self.spans[slot][1] - self.spans[slot][0])
         if meta.get('diarize'):
             self.mapping = speaker_mapping(meta.get('model_text') or '', self.probs)
         else:
             self.mapping = {None: int(np.argmax(self.probs.sum(axis=0)))}
-        for speaker in speakers:
-            slot = self.slot(speaker)
-            if slot in self.references:
-                continue
+        slots = self.spans if short else dict.fromkeys(self.slot(speaker) for speaker in speakers)
+        for slot in slots:
             start, end = self.spans[slot]
             clip = self.folder / f'speaker-{slot}.wav'
             sf.write(str(clip), samples[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)], SAMPLE_RATE)
             heard = await self.stt_engine.transcribe(str(clip), language=self.language, task='asr',
                                                      prompt=ORIGINAL_LANGUAGE_PROMPT)
             ref_text = strip_marks(heard.get('text') or '').strip() or None
+            if short and not spoken_words(ref_text):
+                continue
             codes = await self.loop.run_in_executor(self.executor, self._encode_reference, str(clip), ref_text)
             self.references[slot] = (codes, ref_text)
+        if short:
+            self.spans = {slot: self.spans[slot] for slot in self.references}
+            if not self.spans:
+                raise ValueError('Не вдалося розпізнати слова в коротких окремих зразках голосу.')
+            self.fallback = max(self.spans, key=lambda slot: self.spans[slot][1] - self.spans[slot][0])
 
     def _encode_reference(self, path, text):
         if self.omnivoice:
