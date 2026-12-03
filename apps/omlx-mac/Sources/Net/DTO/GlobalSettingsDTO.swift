@@ -108,7 +108,6 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
 
     struct AuthSettings: Codable, Equatable, Sendable {
         let apiKeySet: Bool
-        let apiKey: String?
         let skipApiKeyVerification: Bool?
         let allowUnauthenticatedInference: Bool?
         let subKeys: [SubKeyDTO]?
@@ -197,18 +196,66 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let markitdownMaxFileSizeMb: Int?
         let markitdownMaxFilesPerRequest: Int?
         let markitdownPdfProcessingEngine: String?
+        let webSearchProvider: String?
+        let webSearchBraveApiKey: String?
+        let webSearchSearxngUrl: String?
+        let webSearchDdgsBackends: String?
+        let webSearchMaxResults: Int?
+        let webSearchContentMode: String?
+        let webSearchContentTruncate: Bool?
+        let webSearchContentMaxChars: Int?
         /// Splash launcher path; nil means the server detects it.
         let splashPath: String?
         let splashKvFormat: String?
+        let splashActivations: String?
         let splashMaxMemoryGb: Double?
         let splashSsdCacheGb: Double?
         let splashAnePrefill: Bool?
+        let splashMaxConcurrentRequests: Int?
+        let transformersEngineEnabled: Bool?
+        let latestTransformersEnabled: Bool?
     }
 
     /// Read-only `external_engines` block: the launcher each external engine
     /// would run on this Mac, and the models it serves now.
     struct ExternalEnginesStatus: Codable, Equatable, Sendable {
         let splash: SplashStatus?
+        let transformers: TransformersStatus?
+    }
+
+    struct TransformersStatus: Codable, Equatable, Sendable {
+        let torchVersion: String?
+        let restartRequired: Bool
+        let runtime: TorchRuntime
+        let latest: LatestTransformers
+
+        struct TorchRuntime: Codable, Equatable, Sendable {
+            let state: String
+            let version: String
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let sizeBytes: Int?
+            let error: String?
+            let active: Bool
+        }
+
+        struct LatestTransformers: Codable, Equatable, Sendable {
+            let state: String
+            let version: String?
+            let packages: [String]
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let error: String
+            let bundledVersion: String?
+            let activeVersion: String?
+            let failure: String
+            let restartRequired: Bool
+        }
+    }
+
+    struct LatestTransformersOnPyPI: Codable, Equatable, Sendable {
+        let version: String
+        let newer: Bool
     }
 
     struct SplashStatus: Codable, Equatable, Sendable {
@@ -310,13 +357,27 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var markitdownMaxFilesPerRequest: Int? = nil
     var markitdownPdfProcessingEngine: String? = nil
 
+    // Shared web search settings.
+    var webSearchProvider: String? = nil
+    var webSearchBraveApiKey: String? = nil
+    var webSearchSearxngUrl: String? = nil
+    var webSearchDdgsBackends: String? = nil
+    var webSearchMaxResults: Int? = nil
+    var webSearchContentMode: String? = nil
+    var webSearchContentTruncate: Bool? = nil
+    var webSearchContentMaxChars: Int? = nil
+
     // External engines: Splash. An empty path returns to automatic
     // detection; `.null` sizes return to automatic sizing.
     var splashPath: String? = nil
     var splashKvFormat: String? = nil
+    var splashActivations: String? = nil
     var splashMaxMemoryGb: PatchOptionalInt? = nil
     var splashSsdCacheGb: PatchOptionalInt? = nil
     var splashAnePrefill: Bool? = nil
+    var splashMaxConcurrentRequests: PatchOptionalInt? = nil
+    var transformersEngineEnabled: Bool? = nil
+    var latestTransformersEnabled: Bool? = nil
 
     /// Path to an MCP server config file. Empty string clears the field on
     /// the server (`global_settings.mcp.config_path = None`). Shared across
@@ -411,4 +472,28 @@ struct UpdateGlobalSettingsResponse: Decodable, Sendable {
     let success: Bool
     let message: String?
     let runtimeApplied: [String]?
+}
+
+struct WebSearchTestRequest: Encodable, Equatable, Sendable {
+    let provider: String
+    let braveApiKey: String
+    let searxngUrl: String
+    let ddgsBackends: String
+    let maxResults: Int
+}
+
+struct WebSearchTestResponse: Decodable, Sendable {
+    struct Result: Decodable, Sendable {
+        let title: String
+        let url: String
+        let snippet: String
+    }
+
+    struct Failure: Decodable, Sendable {
+        let message: String
+    }
+
+    let ok: Bool
+    let results: [Result]?
+    let error: Failure?
 }

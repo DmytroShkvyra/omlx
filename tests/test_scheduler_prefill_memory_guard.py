@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import pytest
 
+from omlx import memory_monitor as mm
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
@@ -22,6 +23,12 @@ from omlx.exceptions import PrefillMemoryExceededError
 from omlx.memory_monitor import MemoryMonitor
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+
+
+@pytest.fixture(autouse=True)
+def _no_bounded_sdpa_routes(monkeypatch):
+    # A route installed earlier in the worker would replace the unpriced fallback.
+    monkeypatch.setattr(mm, "_SDPA_TILED_PREFILL_HEAD_DIMS", {})
 
 
 class _ModelConfig:
@@ -1069,6 +1076,32 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     assert current + old_peak > limit
 
 
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
+    scheduler = _make_scheduler()
+    scheduler._prefill_min_chunk_tokens = 32
+    scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
+    scheduler._set_model_info_for_monitor()
+    scheduler._prefill_transient_tracker = None
+    baseline = scheduler._predicted_chunk_transient(512, cached)
+    reserve = 225 * 1024**2
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
+    scheduler._set_model_info_for_monitor()
+
+    assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
+        baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
+    )
+    headroom = baseline + reserve / 2
+    fitting = scheduler._largest_fitting_prefill_chunk(
+        4096, 32, headroom, cached, gathered_core=False
+    )
+    assert fitting == 480
+    assert scheduler._predicted_chunk_transient(fitting, cached) <= headroom
+    assert scheduler._predicted_chunk_transient(fitting + 32, cached) > headroom
+
+
 def test_preflight_charges_observed_max_transient():
     """A session's observed max chunk transient converts a would-be
     mid-prefill abort into an upfront 400."""
@@ -1376,3 +1409,26 @@ def test_post_prefill_guard_uses_stable_physical_cap(
     else:
         check()
     assert scheduler._reclaim_prefill_headroom.call_count == reclaims
+
+
+def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._prefill_headroom_safety = 1.0
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", return_value=0),
+    ):
+        est = scheduler._admission_estimate(
+            num_prompt_tokens=32768, cached_tokens=0, current=0
+        )
+        held = est.kv_exact
+        scheduler._memory_hot_cache_reserved_bytes = held
+        scheduler.config.hot_cache_budget = SimpleNamespace(
+            total_bytes=held, releasable_bytes=lambda protected: held
+        )
+        scheduler._memory_hard_limit_bytes = est.estimated - held
+        scheduler._memory_hard_watermark_bytes = est.estimated - held
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)

@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from omlx.api.grammar import GRAMMAR_CACHE_LIMIT_BYTES
 from omlx.engine.base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
 
 
@@ -311,6 +312,7 @@ class TestBatchedEngineInitialization:
         engine._engine.engine = inner_engine
         engine._model = object()
         engine._tokenizer = object()
+        engine._prefix_tokens = object()
         engine._grammar_compiler = object()
         engine._grammar_compiler_init_attempted = True
         engine._loaded = True
@@ -320,6 +322,7 @@ class TestBatchedEngineInitialization:
         assert engine._engine is None
         assert engine._model is None
         assert engine._tokenizer is None
+        assert engine._prefix_tokens is None
         assert engine._grammar_compiler is None
         assert engine._grammar_compiler_init_attempted is False
         assert engine._loaded is False
@@ -1508,13 +1511,14 @@ class TestGrammarCompilerLazyInit:
         engine = BatchedEngine(model_name="test-model")
         engine._model = SimpleNamespace(config={"model_type": "k2_horizon"})
         engine._tokenizer = object()
+        engine._engine = MagicMock()
 
         sentinel = object()
         calls: list[int] = []
         results: list[Any] = []
         start = threading.Barrier(8)
 
-        def fake_create(tokenizer, model, cache_limit_bytes=-1):
+        def fake_create(tokenizer, model, **kwargs):
             calls.append(1)
             time.sleep(0.05)
             return sentinel
@@ -1533,3 +1537,24 @@ class TestGrammarCompilerLazyInit:
         assert len(results) == 8
         assert all(result is sentinel for result in results), results
         assert len(calls) == 1
+
+    @pytest.mark.parametrize(
+        ("model_type", "limit"),
+        [("qwen3", GRAMMAR_CACHE_LIMIT_BYTES), ("k2_horizon", 64 * 1024**2)],
+    )
+    def test_compiler_cache_is_bounded(self, model_type, limit):
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._model = SimpleNamespace(config={"model_type": model_type})
+        engine._tokenizer = object()
+        engine._engine = MagicMock()
+        stop_tokens = engine._engine.engine.scheduler._get_stop_tokens.return_value
+
+        with patch("omlx.api.grammar.create_grammar_compiler") as create:
+            assert engine.grammar_compiler is create.return_value
+
+        assert create.call_args.kwargs == {
+            "stop_token_ids": stop_tokens,
+            "cache_limit_bytes": limit,
+        }
